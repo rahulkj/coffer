@@ -215,7 +215,13 @@ assert_contains "login reports the identity" "$LOGIN_OUT" "admin"
 # The config holds a live bearer token. Under a permissive umask, a file
 # created 0600 would still be world-readable if the code never re-chmodded
 # it — and this is the check that says which.
-CONFIG_MODE="$(stat -f '%Lp' "$CONFIG" 2>/dev/null || stat -c '%a' "$CONFIG" 2>/dev/null || echo '?')"
+# stat's flag for "this file's octal permission bits" is -c on GNU and -f on
+# BSD, and the two do not do what the other expects: GNU read of -f '%Lp'
+# returns filesystem-stat output (exit 0, junk result), which is what failed
+# the config-permission assertion on the Linux CI runner. Try -c first —
+# GNU accepts it, BSD errors on it — and fall back to -f, so each platform
+# uses the form written for it.
+CONFIG_MODE="$(stat -c '%a' "$CONFIG" 2>/dev/null || stat -f '%Lp' "$CONFIG" 2>/dev/null || echo '?')"
 assert_eq "config file is 0600 (it holds a bearer token)" "$CONFIG_MODE" "600"
 
 WHOAMI="$("$K" whoami 2>/dev/null || true)"
@@ -246,12 +252,21 @@ ok "set from stdin"
 assert_eq "get returns the value" \
   "$("$K" get services/api/db/password 2>/dev/null)" "$VALUE"
 
-# --raw must not append a newline. Through a pipe, a difference of one byte
-# is a checksum that will not match and a key that will not be accepted —
-# and it is invisible until something downstream rejects it.
-RAW="$("$K" get services/api/db/password --raw 2>/dev/null | xxd -p | tr -d '\n')"
-WANT_RAW="$(printf '%s' "$VALUE" | xxd -p | tr -d '\n')"
-assert_eq "get --raw emits no trailing newline" "$RAW" "$WANT_RAW"
+# --raw must not append a newline, and must emit exactly the value bytes.
+# Comparing through $() is not enough — command substitution strips trailing
+# newlines, so a real newline would be invisible. Byte-compare the actual
+# output instead, with cmp and a byte count: both portable, neither
+# swallowing anything. Through a pipe, a difference of one byte is a
+# checksum that will not match and a key that will not be accepted.
+RAW_FILE="$SCRATCH/raw.out"
+"$K" get services/api/db/password --raw >"$RAW_FILE" 2>/dev/null || bad "get --raw failed"
+RAW_BYTES="$(wc -c <"$RAW_FILE" | tr -d ' ')"
+assert_eq "get --raw emits exactly the value bytes" "$RAW_BYTES" "${#VALUE}"
+if cmp -s "$RAW_FILE" <(printf '%s' "$VALUE"); then
+  ok "get --raw emits no trailing newline"
+else
+  bad "get --raw differs from the bare value — a trailing newline or bad bytes"
+fi
 
 # JSON mode, exercised against a CREATE rather than an overwrite: an
 # overwrite needs --force there too, because --json cannot ask the
