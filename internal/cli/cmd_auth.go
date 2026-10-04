@@ -49,14 +49,14 @@ type grant struct {
 func cmdLogin(fs *flag.FlagSet, args []string) error {
 	var (
 		server   = fs.String("server", "", "server URL (default: the stored one)")
-	fs.StringVar(server, "s", "", "same as --server")
 		username = fs.String("user", "", "username (default: COFFER_USERNAME, then prompt)")
-	fs.StringVar(username, "u", "", "same as --user")
 		password = fs.String("password", "", "password — prefer COFFER_PASSWORD; visible in `ps` here")
-	fs.StringVar(password, "p", "", "same as --password")
 		wait     = fs.Bool("wait", false, "retry for up to 60s if the server is unreachable")
-	fs.BoolVar(wait, "w", false, "same as --wait")
 	)
+	fs.StringVar(server, "s", "", "same as --server")
+	fs.StringVar(username, "u", "", "same as --user")
+	fs.StringVar(password, "p", "", "same as --password")
+	fs.BoolVar(wait, "w", false, "same as --wait")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -238,6 +238,7 @@ func explainLoginError(err error, server string) error {
 func cmdLogout(fs *flag.FlagSet, args []string) error {
 	var keepServer = fs.Bool("keep-server", false,
 		"forget the session locally without asking the server to revoke it")
+	fs.BoolVar(keepServer, "k", false, "same as --keep-server")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}

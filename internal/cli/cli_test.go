@@ -261,6 +261,90 @@ func TestCertBundleRoundTrip(t *testing.T) {
 	}
 }
 
+func TestShortFlagAliases(t *testing.T) {
+	e := newEnv(t)
+	e.login("admin", adminPass)
+
+	// set with short flags
+	e.mustRun("set", "services/api/db/password", "--value", "alias-test")
+	stdout, _ := e.mustRun("get", "services/api/db/password", "-f", "value")
+	if strings.TrimSpace(stdout) != "alias-test" {
+		t.Errorf("get -f value = %q, want alias-test", stdout)
+	}
+
+	// get with -r (raw)
+	stdout, _ = e.mustRun("get", "services/api/db/password", "-r")
+	if stdout != "alias-test" {
+		t.Errorf("get -r = %q, want alias-test", stdout)
+	}
+
+	// set with -v (value)
+	e.mustRun("set", "services/api/db/password2", "-v", "short-val")
+	stdout, _ = e.mustRun("get", "services/api/db/password2", "-f", "value")
+	if strings.TrimSpace(stdout) != "short-val" {
+		t.Errorf("set -v / get -f value = %q, want short-val", stdout)
+	}
+
+	// set with -u/-p (username/password bundle)
+	e.mustRun("set", "services/api/creds", "-u", "alice", "-p", "secret123")
+	stdout, _ = e.mustRun("get", "services/api/creds", "-f", "username")
+	if strings.TrimSpace(stdout) != "alice" {
+		t.Errorf("get -f username = %q, want alice", stdout)
+	}
+	stdout, _ = e.mustRun("get", "services/api/creds", "-f", "password")
+	if strings.TrimSpace(stdout) != "secret123" {
+		t.Errorf("get -f password = %q, want secret123", stdout)
+	}
+
+	// set with -f (field bundle)
+	bundleFile := filepath.Join(t.TempDir(), "cert.pem")
+	if err := os.WriteFile(bundleFile, []byte("fake-cert-data\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.mustRun("set", "services/api/tls", "-f", "cert="+bundleFile)
+	stdout, _ = e.mustRun("get", "services/api/tls", "-f", "cert")
+	if !strings.Contains(stdout, "fake-cert-data") {
+		t.Errorf("get -f cert = %q, want file content", stdout)
+	}
+
+	// rm with -y (force)
+	e.mustRun("rm", "services/api/tls", "-y")
+
+	// ls with -l (long)
+	stdout, _ = e.mustRun("ls", "/", "-l")
+	if !strings.Contains(stdout, "VER") {
+		t.Errorf("ls -l = %q, want header with VER", stdout)
+	}
+
+	// audit with -a (actor) and -l (limit)
+	e.mustRun("audit", "-a", "admin", "-l", "5")
+
+	// keygen with -e (env)
+	stdout, _ = e.mustRun("keygen", "-e")
+	if !strings.Contains(stdout, "COFFER_MASTER_KEY") {
+		t.Errorf("keygen -e = %q, want export line", stdout)
+	}
+
+	// users create with -r (role) and -p (password)
+	e.mustRun("users", "create", "aliasuser", "-r", "user", "-p", "alias-pass-123")
+	stdout, _ = e.mustRun("users", "show", "aliasuser")
+	if !strings.Contains(stdout, "aliasuser") {
+		t.Errorf("users show aliasuser = %q, want aliasuser", stdout)
+	}
+
+	// users update with -p (new password)
+	e.mustRun("users", "update", "aliasuser", "-p", "new-pass-456")
+
+	// users delete with -y (force)
+	e.mustRun("users", "delete", "aliasuser", "-y")
+
+	// global -j (json)
+	stdout, _ = e.mustRun("get", "services/api/db/password", "-j")
+	if !strings.Contains(stdout, `"path"`) {
+		t.Errorf("get -j = %q, want JSON", stdout)
+	}
+}
+
 func TestFullLifecycle(t *testing.T) {
 	e := newEnv(t)
 

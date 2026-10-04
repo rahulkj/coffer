@@ -53,18 +53,21 @@ type secretDoc struct {
 func cmdSet(fs *flag.FlagSet, args []string) error {
 	var (
 		value = fs.String("value", "", "the secret value (visible in `ps` and shell history — prefer stdin)")
-	fs.StringVar(value, "v", "", "same as --value")
 		file  = fs.String("file", "", "read the value from a file instead of stdin")
-	fs.StringVar(file, "i", "", "same as --file (input file)")
 		note  = fs.String("note", "", "free-text note stored alongside the value")
-	fs.StringVar(note, "n", "", "same as --note")
 		yes   = fs.Bool("force", false, "overwrite without confirmation when the path exists")
-	fs.BoolVar(yes, "y", false, "same as --force (skip the prompt)")
 	)
+	fs.StringVar(value, "v", "", "same as --value")
+	fs.StringVar(file, "i", "", "same as --file (input file)")
+	fs.StringVar(note, "n", "", "same as --note")
+	fs.BoolVar(yes, "y", false, "same as --force (skip the prompt)")
 	fields := newMultiFlag()
 	fs.Var(fields, "field", "name=PATH, repeatable: store several PEM values as ONE JSON-object secret, e.g. --field cert=./cert.pem --field key=./key.pem --field ca=./ca.pem")
+	fs.Var(fields, "f", "same as --field")
 	username := fs.String("username", "", "part of stored credentials, paired with --password")
 	password := fs.String("password", "", "part of stored credentials, paired with --username")
+	fs.StringVar(username, "u", "", "same as --username")
+	fs.StringVar(password, "p", "", "same as --password")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -295,10 +298,10 @@ func trimTrailingNewline(s string) string {
 func cmdGet(fs *flag.FlagSet, args []string) error {
 	var (
 		raw   = fs.Bool("raw", false, "print only the value, with no trailing newline handling")
-	fs.BoolVar(raw, "r", false, "same as --raw")
 		field = fs.String("field", "", "print only this field of the JSON document (e.g. value, key_id)")
-	fs.StringVar(field, "f", "", "same as --field")
 	)
+	fs.BoolVar(raw, "r", false, "same as --raw")
+	fs.StringVar(field, "f", "", "same as --field")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -408,10 +411,10 @@ func fetchSecret(client *Client, path string) (secretDoc, error) {
 func cmdRm(fs *flag.FlagSet, args []string) error {
 	var (
 		force  = fs.Bool("force", false, "delete without asking")
-	fs.BoolVar(force, "y", false, "same as --force")
 		keepIf = fs.Bool("if-exists", false, "exit 0 when the path is already gone, for idempotent scripts")
-	fs.BoolVar(keepIf, "e", false, "same as --if-exists")
 	)
+	fs.BoolVar(force, "y", false, "same as --force")
+	fs.BoolVar(keepIf, "e", false, "same as --if-exists")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -481,11 +484,11 @@ func cmdRm(fs *flag.FlagSet, args []string) error {
 func cmdLs(fs *flag.FlagSet, args []string) error {
 	var (
 		prefix    = fs.String("prefix", "", "prefix to list under (default: the positional argument, else /)")
-	fs.StringVar(prefix, "P", "", "same as --prefix")
 		recursive = fs.Bool("recursive", true, "descend into sub-prefixes")
-	fs.BoolVar(recursive, "r", true, "same as --recursive")
 		long      = fs.Bool("l", false, "show version, key id and note")
 	)
+	fs.StringVar(prefix, "P", "", "same as --prefix")
+	fs.BoolVar(recursive, "r", true, "same as --recursive")
 	fs.BoolVar(recursive, "R", true, "same as --recursive")
 	if err := parseFlags(fs, args); err != nil {
 		return err

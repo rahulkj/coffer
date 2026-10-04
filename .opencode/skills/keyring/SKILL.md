@@ -18,6 +18,30 @@ hidden logging.
 | Config paths | `~/.config/coffer/config.json`, 0600 |
 | Env wins over config | `COFFER_SERVER`/`COFFER_TOKEN`/`COFFER_USERNAME`/`COFFER_PASSWORD` always win |
 
+## Short flag aliases
+
+Every long flag has a short alias. The mapping is consistent across commands:
+
+| Long | Short | Long | Short | Long | Short |
+| --- | --- | --- | --- | --- | --- |
+| `--json` | `-j` | `--no-color` | `-C` | `--server` | `-s` |
+| `--user` | `-u` | `--password` | `-p` | `--wait` | `-w` |
+| `--keep-server` | `-k` | `--raw` | `-r` | `--field` | `-f` |
+| `--value` | `-v` | `--file` | `-i` | `--note` | `-n` |
+| `--force` | `-y` | `--username` | `-u` | `--role` | `-r` |
+| `--new-password` | `-p` | `--enable` | `-e` | `--disable` | `-d` |
+| `--if-exists` | `-e` | `--prefix` | `-P` | `--recursive` | `-r` |
+| `--actor` | `-a` | `--denied` | `-d` | `--limit` | `-l` |
+| `--out` | `-o` | `--env` | `-e` | `--key-id` | `-k` |
+
+Notes:
+- `-f` is `--field` in `set`/`get`, but `--force` in `rm`/`users delete` — context-dependent.
+- `-r` is `--raw` in `get`, `--recursive` in `ls`, `--role` in `users create/update`.
+- `-p` is `--password` in `login`/`set`, `--new-password` in `users update`.
+- `-e` is `--env` in `keygen`, `--enable` in `users update`, `--if-exists` in `rm`.
+- `-d` is `--denied` in `audit`, `--disable` in `users update`.
+- `-s` is `--server` in `login` only; the global `--server` has no short alias to avoid ambiguity.
+
 ## Session
 
 ```sh
