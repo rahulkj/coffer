@@ -132,7 +132,9 @@ func usersList(fs *flag.FlagSet, args []string) error {
 func usersCreate(fs *flag.FlagSet, args []string) error {
 	var (
 		role     = fs.String("role", "user", "admin or user")
+	fs.StringVar(role, "r", "user", "same as --role")
 		password = fs.String("password", "", "initial password (COFFER_PASSWORD is also read); prompts if unset")
+	fs.StringVar(password, "p", "", "same as --password")
 		grants   = fs.String("grant", "", "grant spec, repeatable via separate flags is not supported — use --grant /a:read,write")
 		multi    = newMultiFlag()
 	)
@@ -232,9 +234,13 @@ func usersShow(fs *flag.FlagSet, args []string) error {
 func usersUpdate(fs *flag.FlagSet, args []string) error {
 	var (
 		newPassword = fs.String("new-password", "", "set a new password (COFFER_PASSWORD is also read)")
+	fs.StringVar(newPassword, "p", "", "same as --new-password")
 		role        = fs.String("role", "", "admin or user")
+	fs.StringVar(role, "r", "", "same as --role")
 		enable      = fs.Bool("enable", false, "re-enable a disabled account")
+	fs.BoolVar(enable, "e", false, "same as --enable")
 		disable     = fs.Bool("disable", false, "disable the account and revoke its sessions")
+	fs.BoolVar(disable, "d", false, "same as --disable")
 		grant       = fs.String("grant", "", "replace the grant set with this spec")
 		multi       = newMultiFlag()
 	)
@@ -324,6 +330,7 @@ func usersUpdate(fs *flag.FlagSet, args []string) error {
 
 func usersDelete(fs *flag.FlagSet, args []string) error {
 	force := fs.Bool("force", false, "delete without asking")
+	fs.BoolVar(force, "y", false, "same as --force")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -460,8 +467,11 @@ func printUser(u userDoc) {
 func cmdAudit(fs *flag.FlagSet, args []string) error {
 	var (
 		limit  = fs.Int("limit", 50, "how many entries to fetch (max 1000)")
+	fs.IntVar(limit, "l", 50, "same as --limit")
 		actor  = fs.String("actor", "", "only entries for this username")
+	fs.StringVar(actor, "a", "", "same as --actor")
 		deny   = fs.Bool("denied", false, "only entries that were denied")
+	fs.BoolVar(deny, "d", false, "same as --denied")
 		follow = fs.Bool("f", false, "keep printing new entries until interrupted")
 	)
 	if err := parseFlags(fs, args); err != nil {

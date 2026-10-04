@@ -79,8 +79,11 @@ func timeAfter(d time.Duration) <-chan time.Time { return time.After(d) }
 func cmdKeygen(fs *flag.FlagSet, args []string) error {
 	var (
 		outPath = fs.String("out", "", "write the key to this file (0600) instead of stdout")
+	fs.StringVar(outPath, "o", "", "same as --out")
 		env     = fs.Bool("env", false, "print `export` lines for COFFER_MASTER_KEY")
+	fs.BoolVar(env, "e", false, "same as --env")
 		keyID   = fs.String("key-id", "", "also print the matching COFFER_ACTIVE_KEY_ID line")
+	fs.StringVar(keyID, "k", "", "same as --key-id")
 	)
 	if err := parseFlags(fs, args); err != nil {
 		return err

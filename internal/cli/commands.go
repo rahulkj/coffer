@@ -261,9 +261,9 @@ func extractGlobals(args []string) ([]string, globalFlags, error) {
 			} else {
 				rest = append(rest, arg)
 			}
-		case "--json":
+		case "--json", "-j":
 			global.json = true
-		case "--no-color", "--no-colour":
+		case "--no-color", "--no-colour", "-C":
 			global.noColor = true
 		case "--server", "--url":
 			if i+1 >= len(args) {

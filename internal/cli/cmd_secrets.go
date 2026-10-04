@@ -53,9 +53,13 @@ type secretDoc struct {
 func cmdSet(fs *flag.FlagSet, args []string) error {
 	var (
 		value = fs.String("value", "", "the secret value (visible in `ps` and shell history — prefer stdin)")
+	fs.StringVar(value, "v", "", "same as --value")
 		file  = fs.String("file", "", "read the value from a file instead of stdin")
+	fs.StringVar(file, "i", "", "same as --file (input file)")
 		note  = fs.String("note", "", "free-text note stored alongside the value")
+	fs.StringVar(note, "n", "", "same as --note")
 		yes   = fs.Bool("force", false, "overwrite without confirmation when the path exists")
+	fs.BoolVar(yes, "y", false, "same as --force (skip the prompt)")
 	)
 	fields := newMultiFlag()
 	fs.Var(fields, "field", "name=PATH, repeatable: store several PEM values as ONE JSON-object secret, e.g. --field cert=./cert.pem --field key=./key.pem --field ca=./ca.pem")
@@ -291,7 +295,9 @@ func trimTrailingNewline(s string) string {
 func cmdGet(fs *flag.FlagSet, args []string) error {
 	var (
 		raw   = fs.Bool("raw", false, "print only the value, with no trailing newline handling")
+	fs.BoolVar(raw, "r", false, "same as --raw")
 		field = fs.String("field", "", "print only this field of the JSON document (e.g. value, key_id)")
+	fs.StringVar(field, "f", "", "same as --field")
 	)
 	if err := parseFlags(fs, args); err != nil {
 		return err
@@ -364,7 +370,12 @@ func cmdGet(fs *flag.FlagSet, args []string) error {
 
 	// Metadata goes to stderr so it never lands in a redirected file, but
 	// only for a human. A JSON consumer already has it in the document.
-	if !out.JSON && (doc.KeyID != "" || doc.Version > 0) {
+	// --field behaves like --raw: a single explicit value on stdout is the
+	// contract, so even on a terminal the version/keyid/updated footer
+	// would be noise next to the answer (the footer quoted once read as
+	// part of the value when someone `read` it / another value parsed it
+	// out of a captured log).
+	if !out.JSON && *field == "" && (doc.KeyID != "" || doc.Version > 0) {
 		out.Say("%s version %d, key %s, updated %s by %s",
 			dim("·"), doc.Version, doc.KeyID, utcStamp(doc.UpdatedAt), doc.UpdatedBy)
 	}
@@ -397,7 +408,9 @@ func fetchSecret(client *Client, path string) (secretDoc, error) {
 func cmdRm(fs *flag.FlagSet, args []string) error {
 	var (
 		force  = fs.Bool("force", false, "delete without asking")
+	fs.BoolVar(force, "y", false, "same as --force")
 		keepIf = fs.Bool("if-exists", false, "exit 0 when the path is already gone, for idempotent scripts")
+	fs.BoolVar(keepIf, "e", false, "same as --if-exists")
 	)
 	if err := parseFlags(fs, args); err != nil {
 		return err
@@ -468,7 +481,9 @@ func cmdRm(fs *flag.FlagSet, args []string) error {
 func cmdLs(fs *flag.FlagSet, args []string) error {
 	var (
 		prefix    = fs.String("prefix", "", "prefix to list under (default: the positional argument, else /)")
+	fs.StringVar(prefix, "P", "", "same as --prefix")
 		recursive = fs.Bool("recursive", true, "descend into sub-prefixes")
+	fs.BoolVar(recursive, "r", true, "same as --recursive")
 		long      = fs.Bool("l", false, "show version, key id and note")
 	)
 	fs.BoolVar(recursive, "R", true, "same as --recursive")
