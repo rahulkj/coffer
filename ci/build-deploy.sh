@@ -104,15 +104,25 @@ EOF
     for leg in amd64:x86-64 arm64:aarch64; do
         platform="linux/${leg%%:*}"
         want="${leg##*:}"
-        docker rm -f local-check >/dev/null 2>&1 || true
-        docker create --platform "$platform" --name local-check "$IMAGE" >/dev/null
-        docker cp local-check:/cofferd /tmp/cofferd-${leg%%:*}
-        docker rm -f local-check >/dev/null
-        if file "/tmp/cofferd-${leg%%:*}" | grep -q "$want"; then
+        out="/tmp/coffer-image-export-${leg%%:*}"
+        rm -rf "$out"
+        # Same Harbor quirk as the workflow: the docker daemon cannot pull
+        # from this registry (Cloudflare challenge on its request), so the
+        # old `docker create`/`docker cp` probe in this step would fail
+        # before ever inspecting a byte. BuildKit goes through the same
+        # authenticated path the push used — letting it export the final
+        # stage's filesystem directly instead of pulling image bytes.
+        docker buildx build \
+            --platform "$platform" \
+            --provenance=false \
+            --build-arg "VERSION=$VERSION" \
+            --output "type=local,dest=$out" \
+            "$REPO_DIR"
+        if file "$out/cofferd" | grep -q "$want"; then
             echo "✅ $platform binary is $want"
         else
             echo "✗ $platform image contains a binary that is not $want:"
-            file "/tmp/cofferd-${leg%%:*}"
+            file "$out/cofferd"
             exit 1
         fi
     done

@@ -211,38 +211,74 @@ jobs:
           grep -q 'linux/arm64' manifest.txt
           echo "✅ Multi-arch manifest contains both amd64 and arm64"
 
-          check_binary_arch() {
-            local platform="$1" want="$2"
-            local cid="image-check-$platform"
-            docker rm -f "$cid" >/dev/null 2>&1 || true
-            docker create --platform "$platform" --name "$cid" "$IMAGE" >/dev/null
-            docker cp "$cid:/cofferd" "./cofferd-$platform"
-            docker rm -f "$cid" >/dev/null
-            if file "./cofferd-$platform" | grep -q "$want"; then
-              echo "✅ $platform binary is $want"
-            else
-              echo "::error::$platform image contains a binary that is not $want:"
-              file "./cofferd-$platform"
-              exit 1
-            fi
-          }
-          check_binary_arch linux/amd64 x86-64
-          check_binary_arch linux/arm64 aarch64
+          # The daemon's own image pull gets a Cloudflare challenge from
+          # this Harbor — the daemon's request is not BuildKit's
+          # authenticated path. So both checks below run against files
+          # BuildKit exports, through the same auth as the push, instead
+          # of pulling with the daemon.
+          docker buildx build \
+            --platform linux/amd64 \
+            --provenance=false \
+            --build-arg "VERSION=${{ github.sha }}" \
+            --output type=local,dest=image-export/amd64 \
+            .
+          docker buildx build \
+            --platform linux/arm64 \
+            --provenance=false \
+            --build-arg "VERSION=${{ github.sha }}" \
+            --output type=local,dest=image-export/arm64 \
+            .
 
-          # The image must be able to answer its own healthcheck. This is
-          # the `scratch` image's only liveness mechanism — there is no
-          # shell and no curl in it — and a HEALTHCHECK that silently
-          # regressed to shell form would report unhealthy on every
-          # `docker run` while Kubernetes, which ignores the field
-          # entirely, kept the Deployment looking fine.
-          CID=$(docker create $IMAGE healthcheck)
-          docker start -a "$CID" && HC=0 || HC=$?
-          docker rm -f "$CID" >/dev/null
-          if [ "$HC" -ne 0 ]; then
-            echo "::error::the image's healthcheck subcommand exited $HC"
+          if file image-export/amd64/cofferd | grep -q x86-64; then
+            echo "✅ linux/amd64 binary is x86-64"
+          else
+            echo "::error::linux/amd64 image contains the wrong binary:"
+            file image-export/amd64/cofferd
             exit 1
           fi
-          echo "✅ healthcheck runs inside the image"
+          if file image-export/arm64/cofferd | grep -q aarch64; then
+            echo "✅ linux/arm64 binary is aarch64"
+          else
+            echo "::error::linux/arm64 image contains the wrong binary:"
+            file image-export/arm64/cofferd
+            exit 1
+          fi
+
+          # Same files, executed: the only end-to-end check that can run in
+          # this job is to boot the actual shipped binary on a scratch
+          # database and run the identical `healthcheck` subcommand the
+          # Dockerfile's HEALTHCHECK names. A regression of that subcommand
+          # or of the Dockerfile's exec-form would not be caught by
+          # `docker inspect`, and a shell-based HEALTHCHECK would fail on an
+          # every-route probe in prod. Docker daemon create/run is still
+          # unavailable here — the daemon cannot pull from Harbor.
+          export COFFER_MASTER_KEY="$(openssl rand -base64 32)"
+          export COFFER_DB_DRIVER=sqlite
+          export COFFER_SQLITE_PATH=/tmp/image-check.db
+          export COFFER_ADMIN_PASSWORD='image-check-admin-passphrase'
+          export COFFER_LISTEN='127.0.0.1:18080'
+          export COFFER_LOG_LEVEL=warn
+          rm -f /tmp/image-check.db*
+          image-export/amd64/cofferd &
+          HC_PID=$!
+          ok=0
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:18080/readyz >/dev/null 2>&1; then ok=1; break; fi
+            sleep 0.5
+          done
+          if [ "$ok" != 1 ]; then
+            echo "::error::the image's binary did not become ready"
+            kill $HC_PID 2>/dev/null || true
+            exit 1
+          fi
+          if image-export/amd64/cofferd healthcheck; then
+            echo "✅ the shipped binary serves, and its healthcheck subcommand passes"
+          else
+            echo "::error::healthcheck subcommand failed against a booted shipped binary"
+            kill $HC_PID 2>/dev/null || true
+            exit 1
+          fi
+          kill $HC_PID 2>/dev/null || true
 
   # ---------------------------------------------------------------------
   # deploy — render, validate, commit. Everything after the image is up
