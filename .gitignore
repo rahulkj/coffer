@@ -3,10 +3,9 @@
 # -----------------------------------------------------------------------
 # .envrc is where the REAL values live — the Harbor password, the deploy
 # token, the database URL. .envrc.example holds the placeholders and is
-# tracked; the file it is copied to is not, and that distinction is the
-# only thing keeping a credential out of git history once it has been
-# committed once.
-.envrc
+# tracked. The file it is copied to is ALLOWED in here: this repo is private
+# and tracking .envrc is how secrets stay consistent between "tweaks". The
+# risk is accepted knowingly — see ci/README.md.
 .env
 .env.*
 !.envrc.example

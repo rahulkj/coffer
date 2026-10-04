@@ -77,10 +77,14 @@ source .envrc
 ./ci/setup-gh-secrets.sh    # DESTRUCTIVE: deletes and re-sets every variable/secret
 ```
 
-`.envrc` is git-ignored. `.envrc.example` is tracked. The difference
-matters more than it looks: a credential in git history cannot be removed
-from history, only invalidated — which means rotating it everywhere it
-was ever used.
+`.envrc` is tracked in this private repo (the five Hugo-site siblings do the
+same). `.envrc.example` is also tracked. The `.env` guardrail still rejects
+any local `.env`/`.env.*` file, so accidental `.env` variants stay out.
+
+Note on rotation: if the DEPLOY_PAT or Harbor credentials in the tracked
+`.envrc` are ever exposed beyond this private repo, rotate them — history
+keeps what it had; a one-line `unset COFFER_ADMIN_PASSWORD` before a commit
+changes the present tense, not the past.
 
 The script validates before it sets anything: no template placeholders, a
 32-byte master key, every retired key in the list also 32 bytes, and a

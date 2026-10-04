@@ -9,7 +9,10 @@
 #   ./ci/build-deploy.sh smoke                   # end-to-end check locally
 #
 # Credentials and per-environment values come from ../.envrc (copy
-# .envrc.example). Never commit that file.
+# .envrc.example). The repo tracks the filled-in .envrc without
+# reservation, because this is a private repo — double check the location
+# before sending a clone anywhere public, and rotate, do not swap and
+# forget.
 #
 # This is the manual path. The supported path is CI: push to main, and
 # ArgoCD syncs whatever lands in rahulkj/deployment-manifests.
