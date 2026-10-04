@@ -562,4 +562,5 @@ For a template of the Coffer-and-keyring pattern in a real shell —
 
 ## License
 
-Private.
+See [LICENSE](LICENSE). Source-available with a modification ban; any
+derivative work must be released under the same license.
