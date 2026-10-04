@@ -137,6 +137,7 @@ Sessions:
   whoami     who am I, and what am I granted
   status     server health and this client's configuration
   keygen     generate a master encryption key
+  certgen    generate a self-signed certificate
 
 Secrets:
   set        save a secret at a path
@@ -167,6 +168,54 @@ Per-command:
 * `ls --long` — version, key id and note
 * `rm --if-exists` — exit `0` when the path is already gone
 * `audit --denied` / `--actor name` / `-f` — filter, or follow
+
+**Short flag aliases.** Every long flag has a short alias:
+
+| Long | Short | Long | Short | Long | Short |
+|---|---|---|---|---|---|
+| `--json` | `-j` | `--no-color` | `-C` | `--server` | `-s` (login) |
+| `--user` | `-u` | `--password` | `-p` | `--wait` | `-w` |
+| `--keep-server` | `-k` | `--raw` | `-r` | `--field` | `-f` |
+| `--value` | `-v` | `--file` | `-i` | `--note` | `-n` |
+| `--force` | `-y` | `--username` | `-u` | `--role` | `-r` |
+| `--new-password` | `-p` | `--enable` | `-e` | `--disable` | `-d` |
+| `--if-exists` | `-e` | `--prefix` | `-P` | `--recursive` | `-r` |
+| `--actor` | `-a` | `--denied` | `-d` | `--limit` | `-l` |
+| `--out` | `-o` | `--env` | `-e` | `--key-id` | `-k` |
+
+Context-dependent collisions: `-f` is `--field` in `set`/`get` but `--force` in `rm`/`users delete`; `-r` is `--raw` in `get`, `--recursive` in `ls`, `--role` in `users create/update`; `-p` is `--password` in `login`/`set`, `--new-password` in `users update`; `-e` is `--env` in `keygen`, `--enable` in `users update`, `--if-exists` in `rm`; `-d` is `--denied` in `audit`, `--disable` in `users update`.
+
+**Certificate generation.** `keyring certgen` creates a self-signed certificate with optional SANs and stores it as a bundle:
+
+```sh
+# Wildcard cert with SANs, stored in Coffer
+keyring certgen --cn *.example.com --dns *.example.com --dns example.com --days 365 --store /prod/tls/wildcard
+
+# With IP SANs, written to files
+keyring certgen --cn api.example.com --dns api.example.com --ip 10.0.0.1 --out-cert cert.pem --out-key key.pem
+
+# Signed by a CA (the CA cert+key are read locally, never sent to the server)
+keyring certgen --cn *.example.com --ca-cert ca.pem --ca-key ca.key --store /prod/tls/leaf
+```
+
+The private key is generated locally and never leaves the machine. Only the resulting PEM bundle is sent to the server.
+
+**What kinds of secrets can Coffer store?** The value model is deliberately simple — one string per path, optionally a JSON object of named fields — which covers:
+
+| Type | How | Example |
+|---|---|---|
+| Plain text / config | `set --value` or stdin | `keyring set /prod/app/config --value 'debug=true'` |
+| JSON config | `set --value` with JSON | `keyring set /prod/app/config --value '{"debug":true,"port":8080}'` |
+| Username + password | `set --username --password` | `keyring set /prod/db --username app --password 'secret'` |
+| PEM bundle (cert+key+ca) | `set --field` | `keyring set /prod/tls --field cert=c.pem --field key=k.pem` |
+| Self-signed cert | `certgen --store` | `keyring certgen --cn *.example.com --dns *.example.com --store /prod/tls/wildcard` |
+| API token / opaque | `set --value` or stdin | `printf 'tok' \| keyring set /prod/api-token` |
+| Connection string | `set --value` | `keyring set /prod/db_url --value 'postgres://...'` |
+| SSH key | `set --file` | `keyring set /prod/ssh/id_rsa --file ~/.ssh/id_rsa` |
+| Binary / base64 | `set --value` with base64 | `keyring set /prod/blob --value "$(base64 < file.bin)"` |
+
+The audit log records the path and outcome, never the value — so any of
+these are safe to fetch in scripts without leaking into logs.
 
 **Optional-field secrets.** A path stores one value, but that value can be a
 small JSON object of named pieces, so one secret can carry a certificate

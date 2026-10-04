@@ -45,6 +45,7 @@ var commands = []command{
 	{"users", "list, create, inspect and remove users", cmdUsers, true},
 	{"audit", "the access log: who did what, to which path", cmdAudit, true},
 	{"keygen", "generate a master encryption key", cmdKeygen, false},
+	{"certgen", "generate a self-signed certificate", cmdCertgen, false},
 }
 
 // Run executes keyring and returns the process exit code.
@@ -189,13 +190,40 @@ func usage() {
 	fmt.Println()
 	fmt.Println(bold("Examples:"))
 	fmt.Println("  keyring login --server https://coffer.internal --user alice")
+	fmt.Println("  keyring login -s https://coffer.internal -u alice -p 'secret'")
+	fmt.Println()
 	fmt.Println("  keyring set services/api/db/password            # reads stdin")
-	fmt.Println("  keyring get services/api/db/password --raw | psql ...")
-	fmt.Println("  keyring ls /services --recursive")
+	fmt.Println("  keyring set services/api/db/password --value 'my-secret'")
 	fmt.Println("  keyring set services/api/db/password --file ./pwd.txt")
-	fmt.Println("  keyring set services/tls/server --field cert=cert.pem --field key=key.pem --field ca=ca.pem")
-	fmt.Println("  keyring set services/app/db-admin --username dbadmin --password ...")
+	fmt.Println("  keyring set /prod/database --username app --password 'db-pass'")
+	fmt.Println("  keyring set /prod/database -u app -p 'db-pass'")
+	fmt.Println("  keyring set /prod/db_url --value 'postgres://user:pass@host:5432/db'")
+	fmt.Println("  keyring set /prod/tls --field cert=cert.pem --field key=key.pem --field ca=ca.pem")
+	fmt.Println("  keyring set /prod/tls -f cert=cert.pem -f key=key.pem")
+	fmt.Println()
+	fmt.Println("  keyring get services/api/db/password --raw | psql ...")
+	fmt.Println("  keyring get /prod/database --field password")
+	fmt.Println("  keyring get /prod/database -f password")
+	fmt.Println("  keyring get /prod/tls --field cert")
+	fmt.Println()
+	fmt.Println("  keyring ls /services --recursive")
+	fmt.Println("  keyring ls / -l")
+	fmt.Println("  keyring rm /prod/tls --force")
+	fmt.Println("  keyring rm /prod/tls -y")
+	fmt.Println()
+	fmt.Println("  keyring certgen --cn *.example.com --dns *.example.com --dns example.com --days 365 --store /prod/tls/wildcard")
+	fmt.Println("  keyring certgen --cn api.example.com --dns api.example.com --ip 10.0.0.1 --out-cert cert.pem --out-key key.pem")
+	fmt.Println("  keyring certgen --cn *.example.com --ca-cert ca.pem --ca-key ca.key --store /prod/tls/leaf")
+	fmt.Println()
+	fmt.Println("  keyring keygen --env")
+	fmt.Println("  keyring keygen -e")
 	fmt.Println("  keyring audit --limit 50 --json | jq '.entries[] | select(.outcome==\"deny\")'")
+	fmt.Println("  keyring audit -a alice -d -l 20")
+	fmt.Println()
+	fmt.Println("  keyring users create bob --role user --password 'initial-pass' --grant /team-b:read,write")
+	fmt.Println("  keyring users grant bob --grant /team-b:read")
+	fmt.Println("  keyring users update bob --new-password 'new-pass'")
+	fmt.Println("  keyring users delete bob --force")
 	fmt.Println()
 	fmt.Println(dim("Config: " + configPath()))
 }
@@ -218,7 +246,7 @@ func isSession(name string) bool {
 
 func isSecret(name string) bool {
 	switch name {
-	case "set", "get", "rm", "ls":
+	case "set", "get", "rm", "ls", "certgen":
 		return true
 	}
 	return false

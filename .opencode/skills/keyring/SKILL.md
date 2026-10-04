@@ -46,10 +46,13 @@ Notes:
 
 ```sh
 keyring login --server https://coffer.example.com --user alice
+keyring login -s https://coffer.example.com -u alice -p 'secret'
 keyring whoami        # role, grants as prefix table
 keyring status        # healthz/readyz/session vs config and .envrc
 keyring logout        # deletes the token from config; server revokes too
+keyring logout -k     # keep-server: forget locally, don't revoke
 keyring keygen        # -o bare secret format; --env emits export lines
+keyring keygen -e     # same as --env
 ```
 
 `login` times out rather than defaultise everything; `-wait` for 60s if a
@@ -90,6 +93,23 @@ either flat strings or bundles with the same single command.
 keyring set /services/tls/server --field cert=./fullchain.pem --field key=./privkey.pem
 keyring get /services/tls/server --field cert
 ```
+
+## Certificate generation
+
+```sh
+# Wildcard cert with SANs, stored in Coffer
+keyring certgen --cn *.example.com --dns *.example.com --dns example.com --days 365 --store /prod/tls/wildcard
+
+# With IP SANs, written to files
+keyring certgen --cn api.example.com --dns api.example.com --ip 10.0.0.1 --out-cert cert.pem --out-key key.pem
+
+# Signed by a CA (CA cert+key read locally, never sent to server)
+keyring certgen --cn *.example.com --ca-cert ca.pem --ca-key ca.key --store /prod/tls/leaf
+```
+
+The private key is generated locally and never leaves the machine. Only the
+resulting PEM bundle is sent to the server. `--key-type` selects `rsa`
+(default) or `ecdsa`.
 
 ## Exit codes and errors gotcha
 

@@ -345,6 +345,60 @@ func TestShortFlagAliases(t *testing.T) {
 	}
 }
 
+func TestCertgen(t *testing.T) {
+	e := newEnv(t)
+	e.login("admin", adminPass)
+
+	// Generate a self-signed cert with SANs and store it
+	e.mustRun("certgen", "--cn", "*.example.com",
+		"--dns", "*.example.com", "--dns", "example.com",
+		"--ip", "10.0.0.1",
+		"--days", "365",
+		"--store", "/prod/tls/wildcard")
+
+	// The stored bundle should have cert and key fields
+	stdout, _ := e.mustRun("get", "/prod/tls/wildcard", "--field", "cert")
+	if !strings.Contains(stdout, "BEGIN CERTIFICATE") {
+		t.Errorf("cert field = %q, want PEM certificate", stdout)
+	}
+	stdout, _ = e.mustRun("get", "/prod/tls/wildcard", "--field", "key")
+	if !strings.Contains(stdout, "PRIVATE KEY") {
+		t.Errorf("key field = %q, want PEM private key", stdout)
+	}
+
+	// Generate to files
+	certFile := filepath.Join(t.TempDir(), "cert.pem")
+	keyFile := filepath.Join(t.TempDir(), "key.pem")
+	e.mustRun("certgen", "--cn", "api.example.com",
+		"--dns", "api.example.com",
+		"--out-cert", certFile, "--out-key", keyFile)
+
+	certPEM, err := os.ReadFile(certFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(certPEM), "BEGIN CERTIFICATE") {
+		t.Errorf("cert file = %q, want PEM", certPEM)
+	}
+	keyPEM, err := os.ReadFile(keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(keyPEM), "PRIVATE KEY") {
+		t.Errorf("key file = %q, want PEM", keyPEM)
+	}
+
+	// Missing --cn should fail
+	if code, _, _ := e.run("certgen", "--store", "/prod/tls/x"); code != 2 {
+		t.Errorf("certgen without --cn = exit %d, want 2", code)
+	}
+
+	// Missing all outputs should fail
+	if code, _, _ := e.run("certgen", "--cn", "x.com"); code != 2 {
+		t.Errorf("certgen without output = exit %d, want 2", code)
+	}
+}
+
 func TestFullLifecycle(t *testing.T) {
 	e := newEnv(t)
 
