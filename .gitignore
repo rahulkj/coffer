@@ -1,0 +1,67 @@
+# -----------------------------------------------------------------------
+# Environment files
+# -----------------------------------------------------------------------
+# .envrc is where the REAL values live — the Harbor password, the deploy
+# token, the database URL. .envrc.example holds the placeholders and is
+# tracked; the file it is copied to is not, and that distinction is the
+# only thing keeping a credential out of git history once it has been
+# committed once.
+.envrc
+.env
+.env.*
+!.envrc.example
+
+# Per-machine Harbor config. Written by `make harbor-login` (docker login
+# with a config dir instead of the user's ~/.docker), and it holds a
+# registry password in plaintext JSON. It is recreated on demand, so
+# ignoring it costs nothing.
+.docker-harbor/
+
+# -----------------------------------------------------------------------
+# Build output
+# -----------------------------------------------------------------------
+/bin/
+/dist/
+/out/
+*.test
+*.out
+coverage.*
+
+# The local sqlite database. Anything in here is encrypted secrets —
+# committing one would put ciphertext in history, and while ciphertext
+# alone is not a compromise, it is the one file in this repository that
+# must never be shared under any circumstances.
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+/coffer.db
+
+# A key written by `keyring keygen --out` or by hand. Whatever the
+# extension, a 32-byte base64 value in git is a master key in git, and
+# master keys do not get rotated out of history — only rotated away from
+# everything they ever protected.
+*.key
+master.key
+*.pem
+
+# -----------------------------------------------------------------------
+# Tooling
+# -----------------------------------------------------------------------
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Go build/test caches that land in the working tree rather than GOCACHE.
+vendor/
+
+# Rendered manifests. `make render` writes the output to a scratch path on
+# purpose: the rendered copy contains DATABASE_URL and COFFER_MASTER_KEY
+# substituted in plain text, and the one thing that makes a secrets
+# deployment a real incident is a rendered manifest committed next to its
+# template.
+/tmp/
+rendered*.yaml
+*.rendered.yaml

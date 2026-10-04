@@ -1,0 +1,357 @@
+name: Build & Deploy
+
+on:
+  push:
+    branches: ["*"]
+  workflow_dispatch:
+
+# Two rapid pushes would race to push the manifests repo (second push fails on
+# a non-fast-forward). Serialize per branch instead.
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+
+  # ---------------------------------------------------------------------
+  # build — everything that can be checked without a registry or a cluster.
+  # ---------------------------------------------------------------------
+  build:
+    runs-on: ubuntu-latest
+    # Generous for a Go build, and present to stop something hanging forever
+    # rather than to predict how long it takes.
+    #
+    # This is a JOB key, not a workflow key. Written at the top level the YAML
+    # still parses and every local check passes, while GitHub rejects the whole
+    # run with zero jobs and an unrerunnable failure.
+    timeout-minutes: 20
+
+    env:
+      HARBOR_REGISTRY_URL: ${{ vars.HARBOR_REGISTRY_URL }}
+      HARBOR_PROJECT: ${{ vars.HARBOR_PROJECT }}
+      IMAGE_NAME: ${{ vars.IMAGE_NAME }}
+
+    steps:
+    - uses: actions/checkout@v7
+
+    # go-version-file reads `go 1.27` from go.mod rather than a hard-coded
+    # string in two places. A runner image that ships an older toolchain
+    # would otherwise fail on `gopls`-era syntax with a message about the
+    # runner rather than about the version.
+    - name: Setup Go
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: go.mod
+        # The module cache is keyed on go.sum, so a dependency change
+        # invalidates it and a source-only change does not.
+        cache: true
+
+    # The gate on formatting, before anything else runs. `gofmt -l` lists the
+    # files that WOULD change and exits 0 either way, so this has to compare
+    # against empty — a bare `gofmt -l .` step reports the diff and passes,
+    # which is how a repository drifts into three styles.
+    - name: Check formatting
+      run: |
+        set -euo pipefail
+        unformatted="$(gofmt -l .)"
+        if [ -n "$unformatted" ]; then
+          echo "::error::these Go files are not gofmt-clean: $unformatted"
+          gofmt -d $unformatted
+          exit 1
+        fi
+        echo "✓ gofmt clean"
+
+    - name: Vet
+      run: go vet ./...
+
+    # Built before tested, deliberately: a package that does not compile
+    # produces a test failure that names the compile error in a context
+    # nobody reads as a compile error. Building both commands here also
+    # catches a `cmd/` package that was only ever built on a developer's
+    # machine — an x/term import missing from go.sum, for instance, which
+    # a package test would never touch.
+    - name: Build both binaries
+      run: |
+        set -euo pipefail
+        mkdir -p bin
+        CGO_ENABLED=0 go build -trimpath -o bin/cofferd ./cmd/cofferd
+        CGO_ENABLED=0 go build -trimpath -o bin/keyring ./cmd/keyring
+        ./bin/cofferd -version
+        ./bin/keyring --version
+
+    - name: Test
+      run: go test ./...
+
+    # The three shell scripts under ci/ are the deployment path: they build
+    # the image, render the manifest, and bootstrap the repository's
+    # secrets. A bug in one of them is a bug in a step that runs when
+    # something is already being changed, so it is checked here rather than
+    # at the moment it matters. shellcheck ships on the runner image.
+    - name: Lint shell scripts
+      run: shellcheck ci/*.sh
+
+    # The race detector is not redundant with the step above. The server
+    # handles concurrent requests against a shared store and a shared key
+    # ring, and a data race there is a correctness bug that only ever
+    # appears under load — the default run does not detect it, and it is
+    # the class of bug that is cheapest to find here and hardest to find
+    # in a production audit log.
+    #
+    # Skipped on the race-prone paths only if it ever proves too slow; for
+    # now it is seconds and stays.
+    - name: Test under the race detector
+      run: go test -race ./...
+
+    # The end-to-end check: boot the real server on a scratch database and
+    # drive the built CLI through the whole lifecycle. It runs in `build`
+    # rather than in the image job because a failure here is a code
+    # failure, and a code failure should be visible in the same job that
+    # ran the tests.
+    - name: Smoke test
+      run: ./ci/smoke.sh
+
+  # ---------------------------------------------------------------------
+  # image — build and push, split from `build` because it is legitimately
+  # slow (two architectures) and from `deploy` because a slow build must
+  # not eat the manifest job's budget. `concurrency` above serializes
+  # pushes, so an unbounded job is a queue nothing drains.
+  # ---------------------------------------------------------------------
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    needs: build
+
+    env:
+      HARBOR_REGISTRY_URL: ${{ vars.HARBOR_REGISTRY_URL }}
+      HARBOR_PROJECT: ${{ vars.HARBOR_PROJECT }}
+      IMAGE_NAME: ${{ vars.IMAGE_NAME }}
+
+    steps:
+      # The image job needs the source. Missing, the failure is immediate
+      # and literal — "open Dockerfile: no such file" — which at least is
+      # not a subtle one.
+      - uses: actions/checkout@v7
+
+      # Skip `docker login` — its daemon preflight ping to /v2/ gets a 403
+      # from Harbor/Cloudflare before credentials are even used (podman's
+      # challenge-based login succeeds against the same secrets). BuildKit's
+      # push does the normal challenge/token flow, so a hand-built auth
+      # config is all it needs.
+      - name: Log in to Harbor Registry
+        env:
+          HARBOR_REGISTRY_URL: ${{ vars.HARBOR_REGISTRY_URL }}
+          HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+          HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+        run: |
+          AUTH_DIR="${RUNNER_TEMP}/harbor-auth"
+          mkdir -p "${AUTH_DIR}"
+          cat > "${AUTH_DIR}/config.json" <<EOF
+          {
+            "auths": {
+              "${HARBOR_REGISTRY_URL}": {
+                "auth": "$(printf '%s' "${HARBOR_USERNAME}:${HARBOR_PASSWORD}" | base64 -w0)"
+              }
+            }
+          }
+          EOF
+          echo "DOCKER_CONFIG=${AUTH_DIR}" >> "${GITHUB_ENV}"
+
+      # Docker buildx is the canonical multi-arch builder: it resolves the
+      # correct base-image variant per architecture and pushes the manifest
+      # list itself. podman's multi-pipeline build was silently dropping one
+      # architecture from the manifest, which broke kubelet with
+      # ErrImagePull.
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      # Needed even though the build stage pins $BUILDPLATFORM and compiles
+      # natively on the runner for both targets. The final stage still runs
+      # `mkdir` and `apk add` under $TARGETPLATFORM, so the arm64 leg needs
+      # a binfmt handler. Explicit rather than relying on the runner image
+      # happening to ship one — that is what let a build look healthy while
+      # it was not.
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          # Harbor rejects buildx's default OCI provenance attestations
+          # (unknown/unknown platform entries in the manifest list).
+          provenance: false
+          build-args: |
+            VERSION=${{ github.sha }}
+          tags: |
+            ${{ vars.HARBOR_REGISTRY_URL }}/${{ vars.HARBOR_PROJECT }}/${{ vars.IMAGE_NAME }}:latest
+            ${{ vars.HARBOR_REGISTRY_URL }}/${{ vars.HARBOR_PROJECT }}/${{ vars.IMAGE_NAME }}:${{ github.sha }}
+
+      # A buildx push that silently produced one architecture reports
+      # success, and the failure then surfaces as `exec format error` on the
+      # platform that was missing — at runtime, in a pod, with a message
+      # that names neither the image nor the reason.
+      #
+      # The manifest checks below would NOT have caught the opposite bug:
+      # a per-leg manifest list can be perfectly correct while every leg
+      # ships the same binary architecture (e.g. a Dockerfile that forgets
+      # to set GOARCH while building on $BUILDPLATFORM). So the manifest is
+      # checked, and then the actual bytes are checked too — `file` reports
+      # the binary's machine type without needing to execute it, which is
+      # why this works for arm64 on an amd64 runner.
+      - name: Verify the pushed image
+        run: |
+          set -euo pipefail
+          IMAGE="${{ vars.HARBOR_REGISTRY_URL }}/${{ vars.HARBOR_PROJECT }}/${{ vars.IMAGE_NAME }}:${{ github.sha }}"
+          docker buildx imagetools inspect "$IMAGE" | tee manifest.txt
+          grep -q 'linux/amd64' manifest.txt
+          grep -q 'linux/arm64' manifest.txt
+          echo "✅ Multi-arch manifest contains both amd64 and arm64"
+
+          check_binary_arch() {
+            local platform="$1" want="$2"
+            local cid="image-check-$platform"
+            docker rm -f "$cid" >/dev/null 2>&1 || true
+            docker create --platform "$platform" --name "$cid" "$IMAGE" >/dev/null
+            docker cp "$cid:/cofferd" "./cofferd-$platform"
+            docker rm -f "$cid" >/dev/null
+            if file "./cofferd-$platform" | grep -q "$want"; then
+              echo "✅ $platform binary is $want"
+            else
+              echo "::error::$platform image contains a binary that is not $want:"
+              file "./cofferd-$platform"
+              exit 1
+            fi
+          }
+          check_binary_arch linux/amd64 x86-64
+          check_binary_arch linux/arm64 aarch64
+
+          # The image must be able to answer its own healthcheck. This is
+          # the `scratch` image's only liveness mechanism — there is no
+          # shell and no curl in it — and a HEALTHCHECK that silently
+          # regressed to shell form would report unhealthy on every
+          # `docker run` while Kubernetes, which ignores the field
+          # entirely, kept the Deployment looking fine.
+          CID=$(docker create $IMAGE healthcheck)
+          docker start -a "$CID" && HC=0 || HC=$?
+          docker rm -f "$CID" >/dev/null
+          if [ "$HC" -ne 0 ]; then
+            echo "::error::the image's healthcheck subcommand exited $HC"
+            exit 1
+          fi
+          echo "✅ healthcheck runs inside the image"
+
+  # ---------------------------------------------------------------------
+  # deploy — render, validate, commit. Everything after the image is up
+  # in the registry.
+  # ---------------------------------------------------------------------
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: image
+
+    env:
+      SITE_NAME: ${{ vars.SITE_NAME }}
+      IMAGE_NAME: ${{ vars.IMAGE_NAME }}
+      DOMAIN_NAME: ${{ vars.DOMAIN_NAME }}
+      HARBOR_REGISTRY_URL: ${{ vars.HARBOR_REGISTRY_URL }}
+      HARBOR_PROJECT: ${{ vars.HARBOR_PROJECT }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Checkout deployment-manifests repo
+        uses: actions/checkout@v7
+        with:
+          repository: rahulkj/deployment-manifests
+          token: ${{ secrets.DEPLOY_PAT }}
+          path: deployment-manifests
+
+      # Needed for `go run ./ci validate-manifest`. Not redundant with the
+      # build job's — this is a different job on a different runner, and a
+      # validator that was never installed fails with "cannot find module
+      # providing package", which names a missing dependency rather than a
+      # missing step.
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install envsubst
+        run: sudo apt-get update && sudo apt-get install -y gettext-base
+
+      - name: Generate deployment manifests (vm and pi)
+        env:
+          IMAGE: ${{ vars.HARBOR_REGISTRY_URL }}/${{ vars.HARBOR_PROJECT }}/${{ vars.IMAGE_NAME }}:${{ github.sha }}
+          SITE_NAME: ${{ vars.SITE_NAME }}
+          DOMAIN_NAME: ${{ vars.DOMAIN_NAME }}
+          DB_DRIVER: ${{ vars.DB_DRIVER }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          COFFER_MASTER_KEY: ${{ secrets.COFFER_MASTER_KEY }}
+          # Optional. Unset, envsubst renders an empty string, which cofferd
+          # reads as "no retired keys" — the steady state for a deployment
+          # that has never rotated.
+          COFFER_OLD_KEYS: ${{ secrets.COFFER_OLD_KEYS }}
+          # Optional: unset, cofferd generates a bootstrap password and
+          # prints it once to the log. Present, it is used only when the
+          # users table is empty, so a stale value cannot reset an account.
+          COFFER_ADMIN_PASSWORD: ${{ secrets.COFFER_ADMIN_PASSWORD }}
+          COFFER_TOKEN_TTL: ${{ vars.COFFER_TOKEN_TTL }}
+          VM_PLATFORM: ${{ vars.VM_PLATFORM }}
+          PI_PLATFORM: ${{ vars.PI_PLATFORM }}
+        run: |
+          # envsubst replaces an UNSET variable with an empty string, so a
+          # typo in a repository variable name would render a perfectly
+          # valid manifest with `image: ""` and get pushed. Refuse to render
+          # instead — and COFFER_MASTER_KEY deserves this most: an empty one
+          # is a Deployment that rolls and then exits, with the reason
+          # buried in a log nobody is watching.
+          for v in SITE_NAME IMAGE DOMAIN_NAME DB_DRIVER DATABASE_URL COFFER_MASTER_KEY VM_PLATFORM PI_PLATFORM; do
+            if [ -z "${!v}" ]; then
+              echo "::error::\$$v is empty — check the matching repository variable/secret"
+              exit 1
+            fi
+          done
+          cd deployment-manifests
+          mkdir -p vm pi
+          # Two clusters, two rendered files. Only PLATFORM differs: the
+          # host is SITE_NAME.<platform>.DOMAIN_NAME, and each platform's
+          # context/kubeconfig is selected on deploy, so the same file body
+          # would collide on the same IngressRoute host otherwise.
+          PLATFORM="$VM_PLATFORM" envsubst < ${{ github.workspace }}/k8s/deployment.yaml > vm/${{ vars.IMAGE_NAME }}-deployment.yaml
+          PLATFORM="$PI_PLATFORM" envsubst < ${{ github.workspace }}/k8s/deployment.yaml > pi/${{ vars.IMAGE_NAME }}-deployment.yaml
+
+          # The last gate before the manifests repo gets either file. Once it
+          # is pushed, ArgoCD treats it as truth, so a broken manifest has to
+          # fail here — in a second — rather than minutes later as a sync
+          # error nobody is watching.
+          #
+          # It is a Go program rather than an inline script because the
+          # checks are the kind that read badly in shell: that the Service
+          # and the Deployment agree on labels, that the container opens the
+          # port the Service targets, that the envFrom references name the
+          # ConfigMap and Secret in the same file, that nothing survived
+          # envsubst. Each one applies cleanly and then serves nothing, so
+          # none of them is caught by `kubectl apply --dry-run=client`.
+          # Absolute path: this step has already `cd`'d into the
+          # deployment-manifests checkout.
+          cd ${{ github.workspace }}
+          go run ./ci validate-manifest deployment-manifests/vm/${{ vars.IMAGE_NAME }}-deployment.yaml
+          go run ./ci validate-manifest deployment-manifests/pi/${{ vars.IMAGE_NAME }}-deployment.yaml
+
+      - name: Commit and push to deployment-manifests
+        run: |
+          cd deployment-manifests
+          git config user.name "github-actions"
+          git config user.email "github-actions@github.com"
+          git add vm/${{ vars.IMAGE_NAME }}-deployment.yaml pi/${{ vars.IMAGE_NAME }}-deployment.yaml
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "Update ${{ vars.IMAGE_NAME }} deployments to version ${{ github.sha }}"
+            git push
+          fi

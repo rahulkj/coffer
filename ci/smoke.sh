@@ -1,0 +1,361 @@
+#!/usr/bin/env bash
+#
+# coffer — end-to-end smoke test.
+#
+# Boots a real cofferd on a scratch SQLite database, drives keyring through
+# the entire lifecycle against it, and fails on the first disagreement.
+#
+#   ./ci/smoke.sh                  # builds into ./bin, uses a temp dir
+#   ./ci/smoke.sh --keep           # leave the server and config behind
+#   COFFER_SERVER=http://x ./ci/smoke.sh   # test an already-running server
+#
+# Why a shell script and not `go test`: this exercises the two BUILT
+# binaries, the way an operator runs them. The Go tests cover the same logic
+# in-process and are faster, but they cannot catch a build that drops the
+# version ldflags, an image whose entrypoint is wrong, or a config file
+# written with the wrong mode under a real umask. Those are the failures
+# this exists for, and they only exist between two processes.
+set -euo pipefail
+
+BIN_DIR="./bin"
+KEEP=0
+PORT="${SMOKE_PORT:-18477}"
+SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/coffer-smoke.XXXXXX")"
+CONFIG="$SCRATCH/config.json"
+LOG="$SCRATCH/server.log"
+SERVER_PID=""
+
+usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --keep)   KEEP=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "unknown argument: $1" >&2; usage; exit 2 ;;
+  esac
+  shift
+done
+
+# ---------------------------------------------------------------------------
+# Reporting
+# ---------------------------------------------------------------------------
+PASS=0
+FAIL=0
+
+# ok / bad print a line and keep going; the process still exits non-zero if
+# anything failed. Stopping at the first assertion would hide every other
+# problem behind the one that happened to come first, and a smoke test that
+# reports one failure at a time costs five runs to fix one broken build.
+ok()  { PASS=$((PASS+1)); printf '  \033[32m✓\033[0m %s\n' "$1"; }
+bad() { FAIL=$((FAIL+1)); printf '  \033[31m✗\033[0m %s\n' "$1" >&2; }
+die() { printf '\n\033[31msmoke test aborted:\033[0m %s\n' "$1" >&2; exit 1; }
+
+# assert_eq <label> <got> <want>
+assert_eq() {
+  if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 — got [$2], want [$3]"; fi
+}
+
+# assert_contains <label> <haystack> <needle>
+assert_contains() {
+  case "$2" in
+    *"$3"*) ok "$1" ;;
+    *)      bad "$1 — [$3] not found in: $(printf '%s' "$2" | head -3)" ;;
+  esac
+}
+
+assert_not_contains() {
+  case "$2" in
+    *"$3"*) bad "$1 — [$3] WAS present and must not be" ;;
+    *)      ok "$1" ;;
+  esac
+}
+
+# assert_exit <label> <want-code> <command...>
+assert_exit() {
+  local label="$1" want="$2"; shift 2
+  local code=0
+  "$@" >/dev/null 2>&1 || code=$?
+  if [ "$code" = "$want" ]; then ok "$label"; else bad "$label — exit $code, want $want"; fi
+}
+
+cleanup() {
+  [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
+  [ "$KEEP" = 1 ] && {
+    echo ""
+    echo "kept for inspection:"
+    echo "  config  $CONFIG"
+    echo "  log     $LOG"
+    echo "  db      $SCRATCH/coffer.db"
+    return
+  }
+  rm -rf "$SCRATCH"
+}
+trap cleanup EXIT
+
+# ---------------------------------------------------------------------------
+# Build
+# ---------------------------------------------------------------------------
+echo "• building"
+if [ ! -x "$BIN_DIR/cofferd" ] || [ ! -x "$BIN_DIR/keyring" ]; then
+  make --no-print-directory build >/dev/null || die "could not build"
+fi
+[ -x "$BIN_DIR/cofferd" ]  || die "$BIN_DIR/cofferd missing after build"
+[ -x "$BIN_DIR/keyring" ]  || die "$BIN_DIR/keyring missing after build"
+ok "binaries present"
+
+# The version must be stamped. A binary that reports "dev" in production is
+# how a bug report ends up not knowing what it was running — and it is
+# exactly what a missing -X ldflag produces, which nothing else here would
+# catch.
+#
+# Checked by building with a KNOWN value rather than asserting against
+# `dev`: outside a git checkout `git rev-parse` fails and the Makefile
+# legitimately falls back to "dev", so asserting "not dev" would fail on a
+# fresh clone for the wrong reason. Building once with an explicit value
+# tests the ldflag path itself, which is the thing that could break.
+VERSION_OUT="$("$BIN_DIR/keyring" --version)"
+LDCHK="$SCRATCH/ldflag-check"
+mkdir -p "$LDCHK"
+CGO_ENABLED=0 go build -trimpath \
+  -ldflags "-X github.com/rahulkj/coffer/internal/cli.version=smoke-ldflag-check" \
+  -o "$LDCHK/keyring" ./cmd/keyring
+assert_eq "ldflags reach internal/cli.version" \
+  "$("$LDCHK/keyring" --version)" "smoke-ldflag-check"
+
+# Both binaries are built from the same LDFLAGS, so a divergence means one
+# of them was built some other way — usually a stale ./bin from before the
+# Makefile changed, which is precisely what this catches.
+assert_eq "cofferd and keyring report the same version" \
+  "$("$BIN_DIR/cofferd" -version)" "$VERSION_OUT"
+ok "running binaries report version: $VERSION_OUT"
+
+# ---------------------------------------------------------------------------
+# Start the server
+# ---------------------------------------------------------------------------
+echo "• starting server"
+# Declared separately from the assignment: `export X="$(cmd)"` masks cmd's
+# exit status, so a failing openssl would export an EMPTY key and the server
+# would fail to start with a message about a missing variable rather than
+# about the thing that actually went wrong.
+COFFER_MASTER_KEY="$(openssl rand -base64 32)"
+if [ -z "$COFFER_MASTER_KEY" ]; then
+  die "could not generate a master key — is openssl available?"
+fi
+export COFFER_MASTER_KEY
+export COFFER_DB_DRIVER=sqlite
+export COFFER_SQLITE_PATH="$SCRATCH/coffer.db"
+export COFFER_LISTEN="127.0.0.1:$PORT"
+export COFFER_LOG_LEVEL=warn
+export COFFER_ADMIN_PASSWORD='smoke-admin-passphrase'
+export COFFER_CONFIG="$CONFIG"
+export COFFER_SERVER="http://127.0.0.1:$PORT"
+export NO_COLOR=1
+export COFFER_JSON=""
+
+"$BIN_DIR/cofferd" >"$LOG" 2>&1 &
+SERVER_PID=$!
+
+# Wait for readiness rather than sleeping a fixed time: the first boot
+# creates the schema and hashes the bootstrap admin with Argon2id at 64 MiB,
+# which on a cold cache is the slowest thing this process ever does. A fixed
+# sleep is either too short (a flaky failure that blames the wrong thing) or
+# too long (a test nobody wants to run).
+READY=0
+for _ in $(seq 1 60); do
+  if curl -sf "http://127.0.0.1:$PORT/readyz" >/dev/null 2>&1; then
+    READY=1
+    break
+  fi
+  # If the process died, there is no point waiting out the loop — and the
+  # log is where the reason is.
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    break
+  fi
+  sleep 0.5
+done
+
+if [ "$READY" != 1 ]; then
+  echo "--- server log ---" >&2
+  cat "$LOG" >&2 || true
+  die "server did not become ready on port $PORT"
+fi
+ok "server ready (pid $SERVER_PID)"
+
+K="$BIN_DIR/keyring"
+
+# ---------------------------------------------------------------------------
+# Probes
+# ---------------------------------------------------------------------------
+echo "• probes"
+assert_eq "healthz"  "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/healthz")"  200
+assert_eq "readyz"   "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/readyz")"  200
+
+# The healthcheck subcommand exists for the image, which is `scratch` and
+# therefore has no shell and no curl. If it ever regressed to a shell
+# invocation, this is where that surfaces — before anything is pushed.
+assert_exit "cofferd healthcheck exits 0" 0 "$BIN_DIR/cofferd" healthcheck
+assert_exit "cofferd healthcheck exits 1 on a dead port" 1 \
+  env COFFER_HEALTH_URL="http://127.0.0.1:1/healthz" "$BIN_DIR/cofferd" healthcheck
+
+# ---------------------------------------------------------------------------
+# Session
+# ---------------------------------------------------------------------------
+echo "• session"
+assert_exit "status works before login" 0 "$K" status
+
+LOGIN_OUT="$(COFFER_USERNAME=admin COFFER_PASSWORD="$COFFER_ADMIN_PASSWORD" "$K" login 2>&1)" \
+  || bad "login failed: $LOGIN_OUT"
+assert_contains "login reports the identity" "$LOGIN_OUT" "admin"
+
+# The config holds a live bearer token. Under a permissive umask, a file
+# created 0600 would still be world-readable if the code never re-chmodded
+# it — and this is the check that says which.
+CONFIG_MODE="$(stat -f '%Lp' "$CONFIG" 2>/dev/null || stat -c '%a' "$CONFIG" 2>/dev/null || echo '?')"
+assert_eq "config file is 0600 (it holds a bearer token)" "$CONFIG_MODE" "600"
+
+WHOAMI="$("$K" whoami 2>/dev/null || true)"
+# Asserted against whole lines rather than a bare substring: "admin" appears
+# on both the user and the role line, so checking for it anywhere would pass
+# even if the role field went missing — which is the thing worth catching.
+if printf '%s\n' "$WHOAMI" | grep -Eq '^user[[:space:]]+admin$'; then
+  ok "whoami names the user"
+else
+  bad "whoami does not show user admin: $WHOAMI"
+fi
+if printf '%s\n' "$WHOAMI" | grep -Eq '^role[[:space:]]+admin$'; then
+  ok "whoami shows the role"
+else
+  bad "whoami does not show role admin: $WHOAMI"
+fi
+
+# ---------------------------------------------------------------------------
+# Secrets
+# ---------------------------------------------------------------------------
+echo "• secrets"
+
+VALUE='s3cr3t-smoke-value'
+printf '%s\n' "$VALUE" | "$K" set services/api/db/password >/dev/null 2>&1 \
+  || bad "set from stdin failed"
+ok "set from stdin"
+
+assert_eq "get returns the value" \
+  "$("$K" get services/api/db/password 2>/dev/null)" "$VALUE"
+
+# --raw must not append a newline. Through a pipe, a difference of one byte
+# is a checksum that will not match and a key that will not be accepted —
+# and it is invisible until something downstream rejects it.
+RAW="$("$K" get services/api/db/password --raw 2>/dev/null | xxd -p | tr -d '\n')"
+WANT_RAW="$(printf '%s' "$VALUE" | xxd -p | tr -d '\n')"
+assert_eq "get --raw emits no trailing newline" "$RAW" "$WANT_RAW"
+
+# JSON mode, exercised against a CREATE rather than an overwrite: an
+# overwrite needs --force there too, because --json cannot ask the
+# confirmation question and the CLI refuses to decide on the caller's
+# behalf. Asserting the create keeps this test about the output format
+# instead of about that rule (which `set --force --json` covers separately).
+JSON_SET="$(printf '%s\n' "$VALUE" | "$K" set services/api/json-demo --json 2>/dev/null || true)"
+assert_contains "set --json emits the stored document" "$JSON_SET" '"path": "/services/api/json-demo"'
+assert_contains "set --json emits the version" "$JSON_SET" '"version"'
+
+# --json cannot confirm, so an overwrite without --force must be refused
+# with a usage error (exit 2) rather than silently proceeding.
+# The single quotes are deliberate: $0 is expanded by the INNER sh, which
+# receives the keyring path as its own argv[0].
+# shellcheck disable=SC2016
+assert_exit "set --json over an existing path needs --force" 2 \
+  sh -c 'printf "%s\n" "x" | "$0" set services/api/db/password --json >/dev/null 2>&1' "$K"
+
+# Metadata listings must never carry the value — a `ls` that leaks is a
+# leak that happens on every CI run, in a log nobody reads.
+LIST_JSON="$("$K" ls / --json 2>/dev/null || true)"
+assert_contains "ls shows the path"    "$LIST_JSON" "/services/api/db/password"
+assert_not_contains "ls does not leak the value" "$LIST_JSON" "$VALUE"
+
+AUDIT_JSON="$("$K" audit --limit 20 --json 2>/dev/null || true)"
+assert_not_contains "audit does not record values" "$AUDIT_JSON" "$VALUE"
+assert_contains "audit records the read" "$AUDIT_JSON" "secret.read"
+
+# --- permissions -----------------------------------------------------------
+echo "• permissions"
+# Alice must exist first, and be created with a read-only grant so the
+# denial below is a permissions refusal rather than a missing account. She
+# needs a password that clears the same strength policy as any other — a
+# test fixture is not exempt, and pretending otherwise would let the policy
+# and the test drift apart.
+COFFER_USERNAME=admin COFFER_PASSWORD="$COFFER_ADMIN_PASSWORD" \
+  "$K" users create alice \
+    --password 'alice-smoke-passphrase' \
+    --grant /services:read >/dev/null 2>&1 \
+  || bad "could not create alice"
+ok "created alice with a read-only grant on /services"
+
+COFFER_USERNAME=alice COFFER_PASSWORD='alice-smoke-passphrase' "$K" login >/dev/null 2>&1 \
+  || bad "alice login failed"
+ok "alice logged in"
+
+# Read must succeed with the read-only grant — proving the grant was
+# applied at all, so that the denial below cannot be explained by alice
+# simply having no access anywhere.
+assert_eq "read with read-only grant succeeds" \
+  "$("$K" get services/api/db/password 2>/dev/null)" "$VALUE"
+
+# A write with that same grant must be refused with exit 1. Captured with
+# an explicit guard because `set -e` would otherwise treat the EXPECTED
+# non-zero as a script failure and stop here, reporting nothing.
+DENIED_CODE=0
+printf '%s\n' "denied" | "$K" set services/api/db/password --force >/dev/null 2>&1 || DENIED_CODE=$?
+assert_eq "write with read-only grant is refused" "$DENIED_CODE" "1"
+
+DENIED_MSG="$(printf '%s\n' "denied" | "$K" set services/api/db/password --force 2>&1 || true)"
+assert_contains "the refusal names the deciding grant" "$DENIED_MSG" "grant"
+
+# Back to admin for the rest.
+COFFER_USERNAME=admin COFFER_PASSWORD="$COFFER_ADMIN_PASSWORD" "$K" login >/dev/null 2>&1 \
+  || bad "re-login as admin failed"
+
+# --- deletion --------------------------------------------------------------
+echo "• deletion"
+"$K" rm services/api/db/password --force >/dev/null 2>&1 || bad "rm failed"
+ok "rm"
+
+assert_exit "get after delete exits 1" 1 "$K" get services/api/db/password
+GET_ERR="$("$K" get services/api/db/password 2>&1 || true)"
+assert_contains "get after delete says the path is missing" "$GET_ERR" "no secret at"
+
+# A deploy script that removes a secret on every run must not fail on its
+# second run — that is the entire point of --if-exists.
+assert_exit "rm --if-exists on a missing path exits 0" 0 \
+  "$K" rm services/api/db/password --force --if-exists
+
+# ---------------------------------------------------------------------------
+# Path validation
+# ---------------------------------------------------------------------------
+echo "• path validation"
+# These must fail as USAGE errors (exit 2), before any request is made. A
+# traversal attempt that reaches the server is a 400 someone has to find in
+# the server's log instead of an error in the shell that typed it.
+for bad_path in "../etc/passwd" "a//b" "a/./b" "a/b/"; do
+  assert_exit "get $bad_path is a usage error" 2 "$K" get "$bad_path"
+done
+
+# `ls /` is the single most common invocation in the CLI and must work.
+assert_exit "ls / works" 0 "$K" ls /
+
+# ---------------------------------------------------------------------------
+# Logout
+# ---------------------------------------------------------------------------
+echo "• logout"
+assert_exit "logout" 0 "$K" logout
+assert_exit "ls after logout names the fix" 1 "$K" ls /
+
+# ---------------------------------------------------------------------------
+# Summary
+# ---------------------------------------------------------------------------
+echo ""
+if [ "$FAIL" -gt 0 ]; then
+  printf '\033[31m✗ smoke test failed:\033[0m %d passed, %d failed\n' "$PASS" "$FAIL" >&2
+  echo "server log: $LOG" >&2
+  KEEP=1
+  exit 1
+fi
+printf '\033[32m✓ smoke test passed:\033[0m %d checks\n' "$PASS"

@@ -1,0 +1,226 @@
+// Package server is the HTTP API: routing, authentication, authorization and
+// the handlers themselves.
+//
+// The layering is strict and worth stating, because getting it wrong is how
+// secrets APIs leak:
+//
+//	internal/crypto   knows plaintext
+//	internal/store    sees ciphertext only, never plaintext
+//	internal/server   is the ONLY package that holds both at once
+//
+// Handlers decrypt into a response and nothing else. No plaintext is logged,
+// put in an error string, or written to a shared struct that outlives the
+// request.
+package server
+
+import (
+	"context"
+	"strings"
+
+	"github.com/rahulkj/coffer/internal/paths"
+	"github.com/rahulkj/coffer/internal/store"
+)
+
+// Action is what a caller wants to do to a path. Read and write are distinct
+// because the two are granted separately — a CI runner that deploys a config
+// reads secrets it must never be able to change, and a human rotating a
+// credential needs write without needing to read every value underneath.
+type Action string
+
+const (
+	// ActionRead covers GET and list.
+	ActionRead Action = "read"
+	// ActionWrite covers PUT (create and update).
+	ActionWrite Action = "write"
+	// ActionDelete is distinct from write in the API surface so the audit log
+	// can tell "rotated a value" from "removed it" — not because it is
+	// separately grantable. See authorize: a grant that can rewrite a value
+	// can already destroy it.
+	ActionDelete Action = "delete"
+)
+
+// Access is the result of an authorization check.
+type Access struct {
+	Allowed bool
+	// Reason is a sentence written for a person — it is returned to the
+	// caller in the 403 body. "permission denied" tells an operator nothing;
+	// "user bob has no write grant covering /services/api/db" tells them
+	// exactly which grant to add.
+	Reason string
+}
+
+// authorize reports whether a grant set covers an action on a path.
+//
+// # The rule: the most specific grant covering the path decides
+//
+// Grants are evaluated longest-prefix-first (GrantsFor returns them in that
+// order) and the FIRST one whose prefix matches the path is authoritative —
+// whether it allows or refuses. There is no fall-through to a broader grant
+// after a narrow one declines.
+//
+// This is what makes a carve-out possible at all. An admin grants `/` read
+// to everyone and then adds `/internal/secrets` with read unset: under
+// fall-through semantics that second grant would be inert, because the broad
+// one would still answer. Under most-specific-decides it means what it looks
+// like — this subtree is read-only *here*, and the broader grant does not
+// reach back in.
+//
+// It also means ordering is load-bearing rather than cosmetic, which is why
+// the store sorts by `LENGTH(prefix) DESC` and why this function refuses to
+// authorize at all if the order is wrong. Guessing an order would be a
+// silent security hole.
+//
+// # The implication rules within one grant
+//
+//	read    allowed by CanRead  OR CanWrite
+//	write   allowed by CanWrite
+//	delete  allowed by CanWrite
+//
+// Write implies read: being allowed to change a secret without being able to
+// see it is not a coherent permission, and forcing two grants for one
+// operation is the ceremony that makes people paste a root grant everywhere
+// instead. Delete is not separately grantable — a grant that can rewrite a
+// value can already destroy it, so a separate delete bit would be a control
+// that reads as security and is not.
+func authorize(user *store.User, grants []store.Grant, action Action, path string) Access {
+	if user == nil {
+		return Access{Allowed: false, Reason: "not authenticated"}
+	}
+	if user.Disabled {
+		return Access{Allowed: false, Reason: "account is disabled"}
+	}
+	if user.Role == store.RoleAdmin {
+		return Access{Allowed: true, Reason: "admin role"}
+	}
+
+	// Authorization depends entirely on this ordering, so it is asserted
+	// rather than assumed. An unordered set does not produce a wrong answer —
+	// it produces an unpredictable one, which is worse.
+	if !isLongestFirst(grants) {
+		return Access{
+			Allowed: false,
+			Reason:  "grants for " + user.Username + " are not ordered longest-prefix-first; refusing to authorize rather than guess",
+		}
+	}
+
+	for _, g := range grants {
+		if !paths.Match(path, g.Prefix) {
+			continue
+		}
+		// The first prefix covering the path is the answer, allow or deny.
+		if allows(action, g) {
+			return Access{Allowed: true, Reason: grantReason(action, g)}
+		}
+		return Access{
+			Allowed: false,
+			Reason: "grant on " + g.Prefix + " does not permit " + string(action) +
+				" on " + path + " for user " + user.Username +
+				" — it is the most specific grant covering that path",
+		}
+	}
+
+	// Nothing matched: a coverage problem rather than a permission problem.
+	// The fix is different (add a grant vs widen one), so the message is too.
+	var have []string
+	for _, g := range grants {
+		have = append(have, g.Prefix)
+	}
+	if len(have) == 0 {
+		return Access{
+			Allowed: false,
+			Reason:  "user " + user.Username + " has no path grants — ask an admin for a grant on " + path,
+		}
+	}
+	// Naming the action matters as much as naming the path: "no grant
+	// covers /team-b/token" leaves open whether reading or writing was
+	// refused, and they call for different fixes.
+	return Access{
+		Allowed: false,
+		Reason: "no grant covers " + string(action) + " of " + path + " for user " + user.Username +
+			" (grants: " + strings.Join(have, ", ") + ")",
+	}
+}
+
+// isLongestFirst checks the invariant authorize depends on: no entry may be
+// shorter than the one before it. Equal lengths may tie.
+func isLongestFirst(grants []store.Grant) bool {
+	for i := 1; i < len(grants); i++ {
+		if len(grants[i].Prefix) > len(grants[i-1].Prefix) {
+			return false
+		}
+	}
+	return true
+}
+
+// allows applies the implication rules above to one grant.
+func allows(action Action, g store.Grant) bool {
+	switch action {
+	case ActionWrite, ActionDelete:
+		return g.CanWrite
+	default: // ActionRead
+		return g.CanRead || g.CanWrite
+	}
+}
+
+// grantReason names the grant that authorized the request, so an audit entry
+// and a debug log can both say which grant was used rather than "allowed".
+func grantReason(action Action, g store.Grant) string {
+	if action != ActionRead && g.CanWrite {
+		return "write grant on " + g.Prefix
+	}
+	if g.CanRead {
+		return "read grant on " + g.Prefix
+	}
+	return "write grant on " + g.Prefix
+}
+
+// listFilter returns the prefixes a user may list under, so a listing is
+// never "everything, then filter in the handler".
+//
+// Returning the intersection matters: a user with a grant only on
+// `/team-a` who asks for `/` must see `/team-a`, not everything. The
+// caller intersects the results of this with the requested prefix.
+func listablePrefixes(user *store.User, grants []store.Grant) []string {
+	if user == nil {
+		return nil
+	}
+	if user.Role == store.RoleAdmin {
+		return []string{"/"}
+	}
+	var out []string
+	for _, g := range grants {
+		if g.CanRead {
+			out = append(out, g.Prefix)
+		}
+	}
+	return out
+}
+
+// contextKey is the unexported key type for context values, so no other
+// package can collide with or forge an identity.
+type contextKey int
+
+const (
+	ctxUserKey contextKey = iota
+	ctxGrantsKey
+	ctxTokenIDKey
+)
+
+// userFrom extracts the authenticated user, or nil.
+func userFrom(ctx context.Context) *store.User {
+	u, _ := ctx.Value(ctxUserKey).(*store.User)
+	return u
+}
+
+// grantsFrom extracts the user's grants (nil for none).
+func grantsFrom(ctx context.Context) []store.Grant {
+	g, _ := ctx.Value(ctxGrantsKey).([]store.Grant)
+	return g
+}
+
+// tokenIDFrom extracts the bearer token's id, needed by logout to revoke the
+// exact credential in use.
+func tokenIDFrom(ctx context.Context) string {
+	id, _ := ctx.Value(ctxTokenIDKey).(string)
+	return id
+}

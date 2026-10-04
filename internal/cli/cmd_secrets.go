@@ -1,0 +1,736 @@
+package cli
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"strings"
+)
+
+// secretMeta is the listing shape: everything about a secret except its
+// value. The type exists with no Value field on purpose — see cmdLs.
+type secretMeta struct {
+	Path      string `json:"path"`
+	Version   int    `json:"version"`
+	Note      string `json:"note,omitempty"`
+	CreatedAt string `json:"created_at"`
+	UpdatedAt string `json:"updated_at"`
+	UpdatedBy string `json:"updated_by"`
+}
+
+type secretDoc struct {
+	Path      string `json:"path"`
+	Value     string `json:"value"`
+	Version   int    `json:"version"`
+	Note      string `json:"note,omitempty"`
+	KeyID     string `json:"key_id"`
+	CreatedAt string `json:"created_at"`
+	UpdatedAt string `json:"updated_at"`
+	UpdatedBy string `json:"updated_by"`
+}
+
+// ---------------------------------------------------------------------------
+// set
+// ---------------------------------------------------------------------------
+
+// cmdSet saves a secret at a path.
+//
+// The value comes from exactly one of three places, and the command refuses
+// more than one rather than choosing a precedence. Silently preferring --value
+// over a piped stdin would mean `cat pwd | keyring set p --value stale` writes
+// the stale value with no warning, and a secrets CLI that guesses which input
+// it should use is a secrets CLI that will eventually write the wrong one.
+//
+// With no source at all and stdin on a terminal, the value is prompted for
+// without echo. That is the safe default for a person: `keyring set p` at a
+// terminal should never leave the value in the shell history the way
+// `keyring set p --value hunter2` does, and the flag form exists for cases
+// where the value is not sensitive enough to care.
+func cmdSet(fs *flag.FlagSet, args []string) error {
+	var (
+		value = fs.String("value", "", "the secret value (visible in `ps` and shell history — prefer stdin)")
+		file  = fs.String("file", "", "read the value from a file instead of stdin")
+		note  = fs.String("note", "", "free-text note stored alongside the value")
+		yes   = fs.Bool("force", false, "overwrite without confirmation when the path exists")
+	)
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return usagef("usage: keyring set <path> [--value V | --file F | stdin]")
+	}
+	path, err := normalizeArgPath(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+
+	// Count the sources. More than one is a mistake in the invocation, not
+	// a precedence question, and answering it by guessing would eventually
+	// write a value nobody intended.
+	sources := 0
+	if *value != "" {
+		sources++
+	}
+	if *file != "" {
+		sources++
+	}
+	if sources > 1 {
+		return usagef("--value and --file are mutually exclusive — pick one, or pipe the value on stdin")
+	}
+
+	secret, source, err := readValue(*value, *file)
+	if err != nil {
+		return err
+	}
+	if secret == "" {
+		// An empty secret is refused rather than stored. `printf '' |
+		// keyring set p` is almost always a command that failed to
+		// produce anything, and the alternative — storing emptiness —
+		// is indistinguishable later from a real empty value, and much
+		// more likely to be an accident.
+		return usagef("refusing to store an empty value (read from %s) — "+
+			"if you really need an empty secret, store a single space", source)
+	}
+
+	cfg, client, err := authedClient()
+	if err != nil {
+		return err
+	}
+
+	// A blind PUT overwrites. For a secrets store that is a destructive
+	// operation with no undo, so the current version is fetched first and
+	// a confirmation is required unless --force.
+	if !*yes {
+		if existing, err := fetchSecret(client, path); err == nil {
+			question := fmt.Sprintf("%q exists at version %d (updated %s by %s) — overwrite? [y/N] ",
+				path, existing.Version, utcStamp(existing.UpdatedAt), existing.UpdatedBy)
+			if err := confirmChange(question, "overwrite an existing secret"); err != nil {
+				return err
+			}
+		} else if !isNotFound(err) {
+			return err
+		}
+	}
+
+	body := map[string]string{"value": secret}
+	if *note != "" {
+		body["note"] = *note
+	}
+	raw, err := client.Put("/api/v1/secrets/"+escapePath(path), body)
+	if err != nil {
+		return explainSecretError(err, path, cfg.Server)
+	}
+
+	var saved secretDoc
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		// The write succeeded; only the acknowledgement was malformed.
+		// Reporting it as a failure would be wrong — the secret IS stored,
+		// and a script that treats this as an error may retry and think
+		// the retry is what saved it.
+		out.Say("%s saved %s (version unknown — the server's acknowledgement was unreadable)",
+			green("✓"), path)
+		return nil
+	}
+
+	out.Say("%s saved %s %s", green("✓"), bold(path), dim(fmt.Sprintf("version %d", saved.Version)))
+	if out.JSON {
+		out.Emit(raw, nil)
+	}
+	return nil
+}
+
+// readValue resolves the secret's value from a flag, a file, or stdin.
+//
+// It reports which source it used, because that is what an error message
+// about an empty value needs to name.
+func readValue(value, file string) (string, string, error) {
+	if value != "" {
+		return value, "--value", nil
+	}
+	if file != "" {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			return "", "--file", fmt.Errorf("read %s: %w", file, err)
+		}
+		return trimTrailingNewline(string(raw)), file, nil
+	}
+
+	// No flag: stdin.
+	if isTerminalStdin() {
+		// Interactive, and nothing to read from: prompt without echo.
+		// This is the mode `keyring set path` at a terminal should use,
+		// because it leaves no trace anywhere.
+		fmt.Fprint(os.Stderr, "value: ")
+		got, err := promptSecret("")
+		if err != nil {
+			return "", "prompt", err
+		}
+		return got, "prompt", nil
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
+	if err != nil {
+		return "", "stdin", fmt.Errorf("read stdin: %w", err)
+	}
+	return trimTrailingNewline(string(raw)), "stdin", nil
+}
+
+// trimTrailingNewline removes the single trailing newline that a shell
+// redirect or `echo` adds.
+//
+// Exactly one, and only at the end — stripping all trailing whitespace would
+// silently alter a value that deliberately ends in a space or a newline,
+// which for a secret is the kind of change that is invisible until the
+// system it belongs to rejects it. One newline is the universal accident
+// from `echo "$value" > file`; anything more is content.
+func trimTrailingNewline(s string) string {
+	if strings.HasSuffix(s, "\r\n") {
+		return s[:len(s)-2]
+	}
+	if strings.HasSuffix(s, "\n") {
+		return s[:len(s)-1]
+	}
+	return s
+}
+
+// ---------------------------------------------------------------------------
+// get
+// ---------------------------------------------------------------------------
+
+// cmdGet fetches a secret by path.
+//
+// The value goes to stdout and nothing else does. Every other stream — the
+// confirmation, an error, a warning — goes to stderr, so `keyring get p >
+// file` captures exactly the secret and no decoration. That property is the
+// reason Output.Say writes to stderr; breaking it would make the most
+// common invocation subtly wrong in a way nobody notices until the file is
+// used as a credential.
+func cmdGet(fs *flag.FlagSet, args []string) error {
+	var (
+		raw   = fs.Bool("raw", false, "print only the value, with no trailing newline handling")
+		field = fs.String("field", "", "print only this field of the JSON document (e.g. value, key_id)")
+	)
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return usagef("usage: keyring get <path> [--raw] [--field name]")
+	}
+	path, err := normalizeArgPath(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	cfg, client, err := authedClient()
+	if err != nil {
+		return err
+	}
+
+	doc, err := fetchSecret(client, path)
+	if err != nil {
+		return explainSecretError(err, path, cfg.Server)
+	}
+
+	switch {
+	case *field != "":
+		var m map[string]any
+		if err := json.Unmarshal(mustMarshal(doc), &m); err != nil {
+			return fmt.Errorf("decode response: %w", err)
+		}
+		v, ok := m[*field]
+		if !ok {
+			// Naming the fields that DO exist turns a typo into a
+			// one-line fix instead of a trip to the docs.
+			names := make([]string, 0, len(m))
+			for k := range m {
+				names = append(names, k)
+			}
+			sortStrings(names)
+			return usagef("no field %q — available: %s", *field, strings.Join(names, ", "))
+		}
+		out.Raw(fmt.Sprintf("%v", v))
+	case out.JSON:
+		out.Emit(mustMarshal(doc), nil)
+	default:
+		if *raw {
+			// --raw omits the trailing newline entirely, for values that
+			// are sensitive to one — a key, a certificate, something
+			// hashed exactly as given. Without it, `keyring get p --raw
+			// | sha256sum` and `sha256sum < file` disagree.
+			fmt.Print(doc.Value)
+			return nil
+		}
+		out.Raw(doc.Value)
+	}
+
+	// Metadata goes to stderr so it never lands in a redirected file, but
+	// only for a human. A JSON consumer already has it in the document.
+	if !out.JSON && (doc.KeyID != "" || doc.Version > 0) {
+		out.Say("%s version %d, key %s, updated %s by %s",
+			dim("·"), doc.Version, doc.KeyID, utcStamp(doc.UpdatedAt), doc.UpdatedBy)
+	}
+	return nil
+}
+
+// fetchSecret retrieves one secret, returning a typed error for a miss.
+func fetchSecret(client *Client, path string) (secretDoc, error) {
+	var doc secretDoc
+	raw, err := client.Get("/api/v1/secrets/"+escapePath(path), nil)
+	if err != nil {
+		return doc, err
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return doc, fmt.Errorf("could not read the server's response: %w", err)
+	}
+	return doc, nil
+}
+
+// ---------------------------------------------------------------------------
+// rm
+// ---------------------------------------------------------------------------
+
+// cmdRm deletes a secret by path.
+//
+// Deletion is the one operation here with no undo, so it requires either a
+// confirmation or --force, and the confirmation names the exact path. A
+// secrets store that lets `keyring rm $(cat list)` wipe a namespace on a
+// mistyped variable needs the friction.
+func cmdRm(fs *flag.FlagSet, args []string) error {
+	var (
+		force  = fs.Bool("force", false, "delete without asking")
+		keepIf = fs.Bool("if-exists", false, "exit 0 when the path is already gone, for idempotent scripts")
+	)
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return usagef("usage: keyring rm <path> [--force] [--if-exists]")
+	}
+	path, err := normalizeArgPath(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+
+	cfg, client, err := authedClient()
+	if err != nil {
+		return err
+	}
+
+	if !*force {
+		// Show what is being deleted, so the confirmation is about a
+		// known thing rather than a path the person is remembering.
+		if doc, err := fetchSecret(client, path); err == nil {
+			question := fmt.Sprintf("delete %q (version %d, updated %s by %s)? [y/N] ",
+				path, doc.Version, utcStamp(doc.UpdatedAt), doc.UpdatedBy)
+			if err := confirmChange(question, "delete a secret"); err != nil {
+				return err
+			}
+		} else if !isNotFound(err) {
+			return err
+		}
+		// A missing path at this point falls through to the DELETE, which
+		// returns a 404 handled below. Asking to confirm something that
+		// is already gone would be worse than saying so.
+	}
+
+	raw, err := client.Delete("/api/v1/secrets/" + escapePath(path))
+	if err != nil {
+		if isNotFound(err) && *keepIf {
+			// The caller asked for "make it not there". It is not there.
+			// Exit 0 — a script that deletes a secret on every deploy
+			// must not fail on the second run.
+			out.Say("%s %s was already absent", dim("·"), path)
+			return nil
+		}
+		return explainSecretError(err, path, cfg.Server)
+	}
+
+	out.Say("%s deleted %s", green("✓"), bold(path))
+	if out.JSON {
+		out.Emit(raw, nil)
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// ls
+// ---------------------------------------------------------------------------
+
+// cmdLs lists the secrets the caller can see.
+//
+// The scoping is the point: asking for `/` as a user granted on `/team-a`
+// returns `/team-a/...`, not everything. The server does the filtering, so
+// this command shows what is actually visible rather than what the grants
+// suggest should be — which is how a person discovers that a grant is
+// missing.
+//
+// It deliberately cannot show values. The response type has no field for
+// one, so a bug here could not leak them even if the server sent them.
+func cmdLs(fs *flag.FlagSet, args []string) error {
+	var (
+		prefix    = fs.String("prefix", "", "prefix to list under (default: the positional argument, else /)")
+		recursive = fs.Bool("recursive", true, "descend into sub-prefixes")
+		long      = fs.Bool("l", false, "show version, key id and note")
+	)
+	fs.BoolVar(recursive, "R", true, "same as --recursive")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() > 1 {
+		return usagef("usage: keyring ls [prefix] [--recursive] [--l]")
+	}
+
+	p := *prefix
+	if fs.NArg() == 1 {
+		if *prefix != "" {
+			return usagef("give the prefix either as an argument or with --prefix, not both")
+		}
+		p = fs.Arg(0)
+	}
+	if p == "" {
+		p = "/"
+	}
+	// Prefix rules, not secret rules: `ls /` must work, and it cannot with
+	// normalizeArgPath, which treats a trailing slash as "you meant a
+	// secret, not a prefix".
+	normalized, err := normalizePrefix(p)
+	if err != nil {
+		return err
+	}
+
+	cfg, client, err := authedClient()
+	if err != nil {
+		return err
+	}
+
+	q := url.Values{}
+	q.Set("prefix", normalized)
+	if *recursive {
+		// `recursive=true` only matters when the prefix has children to
+		// descend into; the server treats a bare prefix as its own
+		// subtree when this is set.
+		q.Set("recursive", "true")
+	}
+	raw, err := client.Get("/api/v1/secrets", q)
+	if err != nil {
+		return explainSecretError(err, normalized, cfg.Server)
+	}
+
+	var payload struct {
+		Secrets []secretMeta `json:"secrets"`
+		Count   int          `json:"count"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return fmt.Errorf("could not read the server's response: %w", err)
+	}
+
+	if out.JSON {
+		out.Emit(raw, nil)
+		return nil
+	}
+
+	t := NewTable("PATH", "VER", "UPDATED", "BY")
+	t.Noun = "secrets"
+	t.Right = []int{1}
+	t.Empty = noResultsMessage(normalized)
+	for _, s := range payload.Secrets {
+		t.Add(s.Path, fmt.Sprint(s.Version), utcStamp(s.UpdatedAt), dash(s.UpdatedBy))
+	}
+	out.Emit(raw, t)
+
+	if *long && len(payload.Secrets) > 0 {
+		fmt.Println()
+		for _, s := range payload.Secrets {
+			if s.Note == "" {
+				continue
+			}
+			fmt.Printf("  %s %s\n", bold(s.Path), dim(s.Note))
+		}
+	}
+	return nil
+}
+
+// noResultsMessage distinguishes "nothing here" from "you can see nothing",
+// which in a permissions system are different facts with different fixes.
+func noResultsMessage(prefix string) string {
+	if prefix == "/" {
+		return "no secrets visible to you under / — " +
+			"either none exist yet, or none fall within your grants (see `keyring whoami`)"
+	}
+	return fmt.Sprintf("no secrets under %s that you can read", prefix)
+}
+
+// ---------------------------------------------------------------------------
+// Shared
+// ---------------------------------------------------------------------------
+
+// normalizePrefix validates a path given as a prefix argument.
+//
+// Separate from normalizeArgPath because a prefix and a secret are named by
+// different rules, and getting that backwards breaks the most common
+// invocation there is: `keyring ls /`. The root is a valid prefix — it is
+// what "everything I can see" means — while `keyring get /` is meaningless,
+// so the trailing-slash rejection that protects `get` must not apply here.
+//
+// A trailing slash on a non-root prefix is stripped rather than refused. The
+// server's own ValidatePrefix does the same, so `/services/` and `/services`
+// already name one grant there; refusing one of the two spellings client-side
+// would make the CLI disagree with the thing it is talking to, for a
+// difference nobody can observe.
+//
+// The remaining checks — `//`, `.`, `..`, control characters — are shared in
+// spirit with normalizeArgPath and are duplicated rather than imported, for
+// the same reason: the client must not depend on the server's validator as
+// its only gate.
+func normalizePrefix(arg string) (string, error) {
+	p := strings.TrimSpace(arg)
+	if p == "" {
+		return "/", nil
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	if p == "/" {
+		return "/", nil
+	}
+	p = strings.TrimRight(p, "/")
+	if p == "" {
+		// Was only slashes: `///` is not a prefix anyone means.
+		return "", usagef("invalid prefix %q: must be / or a path like /services", arg)
+	}
+	if strings.Contains(p, "//") {
+		return "", usagef("invalid prefix %q: must not contain //", p)
+	}
+	segments := strings.Split(strings.Trim(p, "/"), "/")
+	for _, seg := range segments {
+		if seg == "" {
+			return "", usagef("invalid prefix %q: empty segment", p)
+		}
+		if seg == "." || seg == ".." {
+			return "", usagef("invalid prefix %q: segment %q is not allowed — "+
+				"prefixes are literal, never resolved", p, seg)
+		}
+		for i := 0; i < len(seg); i++ {
+			if seg[i] <= 0x20 || seg[i] == 0x7f {
+				return "", usagef("invalid prefix %q: contains a control character", p)
+			}
+		}
+	}
+	if len(p) > 512 {
+		return "", usagef("invalid prefix: %d bytes is longer than the 512 byte limit", len(p))
+	}
+	return p, nil
+}
+
+// normalizeArgPath validates a path given as a positional argument.
+//
+// It runs the same rules the server does — no leading slash required, no
+// `..`, no `//` — so that a bad path fails here with a usage error instead of
+// round-tripping as a 400 from the server. The server still checks: this is
+// a courtesy, not the control.
+func normalizeArgPath(arg string) (string, error) {
+	p := strings.TrimSpace(arg)
+	if p == "" {
+		return "", usagef("empty path — expected something like services/api/db/password")
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	// The checks below mirror internal/paths. Duplicated deliberately: the
+	// CLI must not import the server's validation as its only gate, or a
+	// refactor there silently changes what the client accepts.
+	if strings.Contains(p, "//") {
+		return "", usagef("invalid path %q: must not contain //", p)
+	}
+	if strings.HasSuffix(p, "/") {
+		return "", usagef("invalid path %q: must not end with / — "+
+			"that names a prefix, which `keyring ls` takes", p)
+	}
+	segments := strings.Split(strings.Trim(p, "/"), "/")
+	for _, seg := range segments {
+		if seg == "" {
+			return "", usagef("invalid path %q: empty segment", p)
+		}
+		if seg == "." || seg == ".." {
+			return "", usagef("invalid path %q: segment %q is not allowed — "+
+				"paths are literal, never resolved", p, seg)
+		}
+		for i := 0; i < len(seg); i++ {
+			if seg[i] <= 0x20 || seg[i] == 0x7f {
+				return "", usagef("invalid path %q: contains a control character", p)
+			}
+		}
+	}
+	if len(p) > 512 {
+		return "", usagef("invalid path: %d bytes is longer than the 512 byte limit", len(p))
+	}
+	return p, nil
+}
+
+// escapePath percent-encodes each segment of an already-validated path.
+//
+// Path segments are escaped individually rather than the whole string, so
+// the separating slashes survive. Escape-path encoding is used because it
+// treats `/` as structural — `a/b` and `a%2Fb` stay distinct — which matters
+// here since the server's routing and the ACL both treat a slash as a
+// boundary, and a form that collapsed them would let one path be checked
+// against another.
+func escapePath(path string) string {
+	trimmed := strings.TrimPrefix(path, "/")
+	segs := strings.Split(trimmed, "/")
+	for i, s := range segs {
+		segs[i] = url.PathEscape(s)
+	}
+	return strings.Join(segs, "/")
+}
+
+// unescapePath reverses escapePath, recovering the segments the server does.
+//
+// It exists so escapePath's behaviour can be asserted as a round trip rather
+// than against a table someone typed: a property check catches a case the
+// table forgot, which for percent-encoding is the usual way a bug survives.
+func unescapePath(escaped string) (string, error) {
+	segs := strings.Split(escaped, "/")
+	for i, s := range segs {
+		got, err := url.PathUnescape(s)
+		if err != nil {
+			return "", err
+		}
+		segs[i] = got
+	}
+	return strings.Join(segs, "/"), nil
+}
+
+// explainSecretError turns the common failures into instructions.
+func explainSecretError(err error, path, server string) error {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return err
+	}
+	switch apiErr.Status {
+	case 404:
+		return fmt.Errorf("no secret at %q on %s (%w)", path, server, err)
+	case 403:
+		return fmt.Errorf("denied: %s (%s) — ask an administrator for a grant covering this path",
+			apiErr.Message, server)
+	case 401:
+		return fmt.Errorf("your session was rejected — run `keyring login` again (%w)", err)
+	default:
+		return err
+	}
+}
+
+func isNotFound(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.Status == 404
+}
+
+// isTerminalStdin reports whether stdin is a terminal.
+//
+// It decides whether a missing value should be prompted for (interactive) or
+// read (piped), which is the difference between `keyring set p` being
+// interactive and being a hang.
+func isTerminalStdin() bool {
+	info, err := os.Stdin.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice != 0
+}
+
+// confirmChange asks before an irreversible change, and refuses when there is
+// nobody to ask.
+//
+// The non-TTY branch is the important one. An earlier version prompted
+// unconditionally when stdin was not a terminal, which meant
+// `echo "$pwd" | keyring set p` over an existing path read the confirmation
+// from a stdin that had already been consumed, got EOF, and reported
+// "aborted" — a script could never overwrite anything and never learned that
+// --force was the answer. Refusing with the instruction instead turns a
+// silent dead end into a one-word fix.
+//
+// It is also why --json suppresses the prompt: a JSON consumer has nowhere
+// to put a question, and answering one on its behalf would be a guess.
+func confirmChange(question, doing string) error {
+	if out.JSON {
+		return usagef("%s needs confirmation, which --json cannot ask for — pass --force", doing)
+	}
+	if !isTerminalStdin() {
+		return usagef("%s — no terminal to ask, so pass --force to confirm it", doing)
+	}
+	confirmed, err := promptConfirm(question)
+	if err != nil {
+		return err
+	}
+	if !confirmed {
+		return usagef("aborted — nothing changed")
+	}
+	return nil
+}
+
+// promptConfirm asks a yes/no question and defaults to no.
+//
+// Defaulting to no means an accidental Enter — the reflex after typing a
+// long path — leaves everything unchanged. It reads from stdin rather than a
+// terminal device so it is testable, and the newline the terminal suppressed
+// is printed by hand afterwards.
+func promptConfirm(question string) (bool, error) {
+	fmt.Fprint(os.Stderr, question)
+	var answer string
+	if _, err := fmt.Fscanln(os.Stdin, &answer); err != nil && !errors.Is(err, io.EOF) {
+		fmt.Fprintln(os.Stderr)
+		return false, nil
+	}
+	// The terminal suppressed the newline when the key was pressed, so it
+	// has to be printed here or the next line of output — which may be an
+	// error — starts on the prompt's line.
+	fmt.Fprintln(os.Stderr)
+	answer = strings.ToLower(strings.TrimSpace(answer))
+	return answer == "y" || answer == "yes", nil
+}
+
+// dash renders an empty cell as an em dash, so a blank in a column reads as
+// "no value" rather than as a misaligned row.
+func dash(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return dim("—")
+	}
+	return s
+}
+
+// labelled prints an aligned `label   value` pair.
+//
+// The padding is measured against the label only, and the widest label in a
+// block is what every line pads to — without it, `whoami` prints "user" and
+// "session expires" at different indents and the block stops reading as one
+// thing. Alignment is what makes a handful of key/value lines look like a
+// report instead of an accidental list.
+func labeled(width int, label, value string) {
+	fmt.Printf("%-*s  %s\n", width, dim(label), value)
+}
+
+// labelWidth returns the padding width for a set of labels.
+func labelWidth(labels ...string) int {
+	w := 0
+	for _, l := range labels {
+		if len(l) > w {
+			w = len(l)
+		}
+	}
+	return w
+}
+
+// mustMarshal is json.Marshal for responses that are already known-good JSON
+// the CLI just decoded. Marshalling a struct it unmarshalled from valid JSON
+// cannot realistically fail, and a panic here would be a clearer bug report
+// than a nil dereference three frames later.
+func mustMarshal(v any) json.RawMessage {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		panic(fmt.Sprintf("re-encode response: %v", err))
+	}
+	return raw
+}

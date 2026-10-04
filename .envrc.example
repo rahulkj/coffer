@@ -1,0 +1,95 @@
+# Coffer — environment template.
+#
+#   cp .envrc.example .envrc
+#   # fill in the real values
+#   source .envrc
+#
+# .envrc is git-IGNORED (see .gitignore). This file is tracked and holds
+# placeholders only. The difference matters more than it looks: once a real
+# Harbor password or a DEPLOY_PAT lands in git history it cannot be removed
+# from history, only invalidated — which means rotating it everywhere it was
+# ever used, and explaining to whoever else had it that it changed.
+#
+# Used by: `make` targets, `./ci/setup-gh-secrets.sh`, docker-compose.
+
+# -----------------------------------------------------------------------
+# Container registry (Harbor)
+# -----------------------------------------------------------------------
+export HARBOR_REGISTRY_URL=harbor.cloudlab.rocks
+export HARBOR_PROJECT=public
+export HARBOR_USERNAME='replace-me'
+export HARBOR_PASSWORD='replace-me'
+
+# CI needs to push to Harbor and push manifests to the ArgoCD repo. Both
+# are fine-grained tokens; neither should ever be a personal access token
+# with full account scope.
+export HARBOR_TOKEN=''              # optional: robot account token, if not using password
+export DEPLOY_PAT=''                # github PAT with repo scope on deployment-manifests
+
+# -----------------------------------------------------------------------
+# Image and deployment identity
+# -----------------------------------------------------------------------
+export IMAGE_NAME=coffer
+export SITE_NAME=coffer
+export DOMAIN_NAME=k8s.lab.int
+export PLATFORM=vm                  # vm | pi — decides the ingress host prefix
+
+# -----------------------------------------------------------------------
+# Database — a real value, NOT a placeholder, is required before the
+# server will start.
+#
+# Provisioning is a manual step (see README "Provisioning the database"):
+#
+#   CREATE USER coffer WITH PASSWORD 'change-me';
+#   CREATE DATABASE coffer OWNER coffer;
+#
+# then put the connection string here. sslmode=require unless the database
+# is inside the cluster with its own CA.
+# -----------------------------------------------------------------------
+export DB_DRIVER=pg                 # pg in production; sqlite is local-dev only
+export DATABASE_URL='postgres://coffer:change-me@db-host:5432/coffer?sslmode=require'
+
+# -----------------------------------------------------------------------
+# Encryption keys
+# -----------------------------------------------------------------------
+# The master key wraps every per-secret data key. Losing it makes every
+# stored secret permanently unreadable; there is no recovery path, because
+# a recovery path would be a second place the key is kept.
+#
+#   openssl rand -base64 32        # or: keyring keygen
+#
+# Must be base64 of exactly 32 bytes. A 32-character base64 STRING is 24
+# decoded bytes and will be rejected — which is the correct outcome, since
+# the alternative is a server that starts with a key nobody chose.
+export COFFER_MASTER_KEY='replace-me-32-random-bytes-base64'
+
+# Identifier the active key is stored under. Only changes on rotation,
+# and only alongside COFFER_OLD_KEYS below.
+export COFFER_ACTIVE_KEY_ID=k1
+
+# Retired keys, `id=base64,id=base64`, decrypt-only. Empty until the first
+# rotation. Keep it here rather than in the manifest so the previous key
+# survives a redeploy.
+export COFFER_OLD_KEYS=''
+
+# -----------------------------------------------------------------------
+# Bootstrap admin
+# -----------------------------------------------------------------------
+# Applied ONLY when the users table is completely empty. Set it once, sign
+# in, change the password, then clear it — a password that stays in an
+# environment file is one that will be read by something that should not
+# have it.
+#
+# Left empty, cofferd generates one and prints it once to the log.
+export COFFER_ADMIN_PASSWORD=''
+
+# -----------------------------------------------------------------------
+# Server tuning
+# -----------------------------------------------------------------------
+export COFFER_LISTEN=':8080'
+export COFFER_TOKEN_TTL=12h
+export COFFER_LOG_LEVEL=info
+
+# Local development against a file instead of Postgres.
+# export DB_DRIVER=sqlite
+# export COFFER_SQLITE_PATH=./coffer.db

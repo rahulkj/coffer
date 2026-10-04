@@ -1,0 +1,76 @@
+# The build context is everything `COPY . .` would otherwise pick up, and
+# this Dockerfile's build stage only needs source. The deny-list below is
+# long because the allow-list is short, and starting from `*` is the only
+# form that keeps adding a directory from silently widening the context.
+#
+# Why it matters beyond build time: the context is tarred and sent to the
+# daemon before the first instruction runs. A stray .envrc, a .git directory
+# of a few hundred megabytes, or a local coffer.db with ciphertext in it
+# all ship at that point — whether or not the Dockerfile ever copies them.
+# Excluding them is the only thing that stops that.
+
+# -----------------------------------------------------------------------
+# Everything, then re-include what the build actually reads.
+# -----------------------------------------------------------------------
+*
+
+# --- required: the module and the two commands built in stage 1 ---
+!go.mod
+!go.sum
+!cmd/
+!cmd/**
+
+!internal/
+!internal/**
+
+# --- required: this file itself is harmless but harmless is not the same
+# as needed, so it stays excluded with everything else below ---
+
+# The negations above are the complete list. Everything that follows is
+# documentation, CI, deployment state and local configuration — none of
+# which a compile reads.
+
+# Local configuration, which may hold credentials.
+.envrc
+.env
+.env.*
+.docker-harbor/
+*.key
+*.pem
+coffer.db
+*.db
+*.db-wal
+*.db-shm
+
+# Repository and tooling metadata.
+.git/
+.github/
+.gitignore
+.dockerignore
+.opencode/
+.hypothesis/
+.idea/
+.vscode/
+.DS_Store
+
+# Written and generated output.
+bin/
+dist/
+out/
+tmp/
+rendered*.yaml
+coverage.*
+*.test
+*.out
+
+# Deployment and CI material. The image runs a server; it does not deploy
+# itself, and shipping the ArgoCD target's rendered manifests into a
+# container's build context would be a second copy of the secrets they
+# contain.
+ci/
+k8s/
+Makefile
+README.md
+LICENSE
+docker-compose.yml
+Dockerfile

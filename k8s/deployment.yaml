@@ -1,0 +1,429 @@
+# Kubernetes manifest for coffer — every resource in one file.
+#
+# Rendered with `envsubst` from the GitHub secrets and variables of
+# .github/workflows/deploy.yml, and written into the SEPARATE
+# rahulkj/deployment-manifests repository at vm/<SITE_NAME>-deployment.yaml,
+# which ArgoCD watches. Do not edit the rendered copy: it is overwritten on
+# every push. Edit this template instead.
+#
+# Render it by hand the same way the workflow does:
+#
+#   export SITE_NAME=coffer IMAGE=harbor.example.com/public/coffer:v1 \
+#          PLATFORM=vm DOMAIN_NAME=example.com DB_DRIVER=pg \
+#          DATABASE_URL='postgres://…' \
+#          COFFER_MASTER_KEY="$(openssl rand -base64 32)"
+#   envsubst < k8s/deployment.yaml | kubectl apply -f -
+#
+# Substituted variables (all come from the workflow env block — see ci/README.md
+# for the full table). They are listed here WITHOUT the leading dollar sign on
+# purpose: envsubst substitutes inside comments too, so a dollar sign in this
+# header would copy key material into the rendered file a second time, in plain
+# text, in a comment.
+#
+#   SITE_NAME       resource-name prefix and label value
+#   IMAGE           full image reference, including the commit-sha tag
+#   PLATFORM        deployment target, used to build the ingress host
+#   DOMAIN_NAME     base domain; the server answers on
+#                   SITE_NAME.PLATFORM.DOMAIN_NAME
+#   DB_DRIVER       pg in production (sqlite is local-dev only)
+#   COFFER_TOKEN_TTL   how long a bearer token lives
+#   DATABASE_URL, COFFER_MASTER_KEY, COFFER_OLD_KEYS, COFFER_ADMIN_PASSWORD
+#                   -> the Secret below
+#
+# ---------------------------------------------------------------------------
+# Why one file
+# ---------------------------------------------------------------------------
+# There is deliberately no kustomization and no per-resource files. A split
+# tree has no atomicity: `kubectl apply -f k8s/` creates the ConfigMap, the
+# Deployment, the Service and the Ingress in whatever order the API server
+# accepts them, so a half-applied deploy is a real state with a real outage —
+# the Deployment rolling out before its Secret exists crash-loops, or the
+# Ingress routes to a Service with no endpoints. One file is one apply, and a
+# rejection happens before anything is created.
+#
+# ---------------------------------------------------------------------------
+# Why there is no migration Job
+# ---------------------------------------------------------------------------
+# (The same trap as the sibling project: a PreSync hook must COMPLETE before
+# ArgoCD applies anything else, and if that Job reads the ConfigMap and Secret
+# that the sync itself creates, it waits for them while they wait for it. It
+# reports OutOfSync on every resource with the latest revision already
+# fetched — which reads like a fetch problem and never is.)
+#
+# cofferd needs no migration step anyway. Its schema is created by the process
+# that owns it, on every boot, from idempotent IF NOT EXISTS statements that
+# take a Postgres advisory lock — so both replicas of a rolling update running
+# it simultaneously is safe rather than a race. A broken schema change shows up
+# as a Deployment that does not become Ready, visible in `kubectl get pods`
+# within seconds, instead of a sync that blocks for ten minutes and retries
+# forever with nothing logged.
+#
+# Note on labels: every resource and every pod template uses `app: $SITE_NAME`
+# because that label is what the selectors match. Changing one without the
+# others silently stops the Service from selecting any pod — which presents as
+# a connection timeout, not an error.
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: $SITE_NAME-config
+  namespace: default
+  labels:
+    app: $SITE_NAME
+data:
+  # Bound on every interface inside the pod; the Service is what exposes it.
+  # The port matches the image's EXPOSE and the default of COFFER_LISTEN, and
+  # is stated here so that changing it is one edit rather than three.
+  COFFER_LISTEN: ":8080"
+
+  # Production is Postgres only. COFFER_DB_DRIVER=sqlite exists for local dev
+  # and has no place here: a sqlite pod would hold its own private database
+  # file, so every replica would have different data — and the Deployment
+  # below runs two.
+  COFFER_DB_DRIVER: "$DB_DRIVER"
+
+  # Info, not debug. Every secret access is already recorded in the audit
+  # table with actor, path and outcome, so request-level logging adds volume
+  # without adding facts; debug is there for diagnosing a specific problem
+  # and is a ConfigMap edit plus a rollout away.
+  COFFER_LOG_LEVEL: "info"
+
+  # An identifier, not key material — safe in a ConfigMap, and it has to be
+  # here rather than in the Secret because the key RING spans both: the
+  # active key's id sits beside its bytes in COFFER_OLD_KEYS, and a rotation
+  # means editing both. The bytes themselves are in the Secret.
+  COFFER_ACTIVE_KEY_ID: "k1"
+
+  # A bearer token is a credential for as long as it lives, and this server
+  # has no revocation-by-default posture — 12h bounds the damage from one
+  # that leaks, while staying long enough that a working day needs a single
+  # login. Shorten it for a higher-threat deployment; every `keyring`
+  # command re-authenticates transparently when it expires.
+  COFFER_TOKEN_TTL: "$COFFER_TOKEN_TTL"
+
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: $SITE_NAME-secret
+  namespace: default
+  labels:
+    app: $SITE_NAME
+type: Opaque
+stringData:
+  # External Postgres, reachable from the cluster. Not in the ConfigMap above:
+  # a ConfigMap is readable by anything that can read pods in the namespace,
+  # shows up in `kubectl describe` output, and ends up in support bundles.
+  # This one carries a password.
+  DATABASE_URL: "$DATABASE_URL"
+
+  # THE master key. base64 of 32 bytes: `openssl rand -base64 32`, or
+  # `keyring keygen`, which does it with crypto/rand and prints the same
+  # encoding.
+  #
+  # Losing it makes every stored secret permanently unreadable — there is no
+  # recovery path, because a recovery path would be a place the key is also
+  # kept. Changing it without COFFER_OLD_KEYS below has the same effect on
+  # everything written under the old one.
+  #
+  # Rotation, in order: set COFFER_ACTIVE_KEY_ID to the new id, move the old
+  # bytes into COFFER_OLD_KEYS as id=base64, replace this value, roll the
+  # pods, then run `cofferd`'s rewrap against every row to re-encrypt under
+  # the new key, and only then remove the old entry. Removing it first
+  # orphans every secret that has not been rewrapped yet.
+  COFFER_MASTER_KEY: "$COFFER_MASTER_KEY"
+
+  # Retired keys, comma-separated `id=base64`, decrypt-only. Rendered as an
+  # empty string when the repository variable is unset, which cofferd reads
+  # as "no retired keys" — that is the steady state for a deployment that
+  # has never rotated.
+  #
+  # It is in the Secret rather than the ConfigMap for the same reason
+  # DATABASE_URL is: these are still keys, and being retired does not make
+  # them less able to decrypt everything written while they were active.
+  COFFER_OLD_KEYS: "$COFFER_OLD_KEYS"
+
+  # Bootstrap password for the first admin, applied ONLY when the users table
+  # is completely empty. If any user exists, cofferd ignores this entirely and
+  # logs at debug — a stale secret left in a Deployment must never reset an
+  # account on a restart, which is exactly how a "convenience" variable
+  # becomes a privilege-escalation path for anyone who can edit the manifest.
+  #
+  # Delete it once you have signed in and changed the password. Absent, the
+  # server generates one and prints it once to the pod log.
+  COFFER_ADMIN_PASSWORD: "$COFFER_ADMIN_PASSWORD"
+
+  # stringData, not data: the values are base64'd by the API server. Still
+  # plain text in git — the manifests repo is where the rendered copy lives,
+  # so treat that repository as a secret store (private, tight access).
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: $SITE_NAME
+  namespace: default
+  labels:
+    app: $SITE_NAME
+spec:
+  # Stateless: everything lives in Postgres and the pod writes nothing to
+  # disk, so replicas scale freely and a rollout can surge. Two, so a node
+  # drain with the PodDisruptionBudget below in force still leaves one
+  # serving — and so a rolling update never has a moment with zero endpoints.
+  replicas: 2
+  selector:
+    matchLabels:
+      app: $SITE_NAME
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      # The old pods keep serving until the new ones pass readiness. A
+      # secrets server with no endpoints is an outage for every deploy
+      # script running at the time.
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: $SITE_NAME
+    spec:
+      # cofferd handles SIGTERM: signal.NotifyContext cancels, then
+      # http.Server.Shutdown drains in-flight requests with its own 20s
+      # deadline. 30s gives that deadline room to expire before kubelet
+      # sends SIGKILL — otherwise a request still being written is cut off
+      # mid-response by our own shutdown.
+      terminationGracePeriodSeconds: 30
+      containers:
+      - name: $SITE_NAME
+        image: $IMAGE
+        # CI pins the image to the commit sha, so this never resolves a
+        # moving tag; Always is here to stay honest if someone hand-edits
+        # the rendered manifest to point at :latest.
+        imagePullPolicy: Always
+        ports:
+        - containerPort: 8080
+          name: http
+          protocol: TCP
+        envFrom:
+        - configMapRef:
+            name: $SITE_NAME-config
+        - secretRef:
+            name: $SITE_NAME-secret
+        # Liveness: /healthz answers from the process without touching the
+        # database. Deliberately NOT /readyz — a Postgres blip must drain
+        # traffic, not restart every pod. Restarting cannot fix an
+        # unreachable database, and it takes down a process that would have
+        # recovered on its own the moment the database returned.
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: http
+          initialDelaySeconds: 15
+          periodSeconds: 20
+          timeoutSeconds: 3
+          failureThreshold: 3
+        # Readiness: /readyz pings the database and answers 503 while it is
+        # unreachable. That is the point — the pod drops out of the Service
+        # endpoints instead of serving 500s, and is not killed.
+        #
+        # initialDelaySeconds gives the first boot time to create the schema
+        # and, if it is the very first boot, hash the bootstrap admin with
+        # Argon2id — 64 MiB and three iterations, which on a cold cache is
+        # the slowest thing this process ever does.
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: http
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 3
+        resources:
+          # Argon2id is configured for 64 MiB of memory per hash, and a
+          # concurrent burst of logins allocates one per request. The
+          # request is set well above that so the scheduler accounts for
+          # the real peak rather than the idle figure; the limit is above
+          # it again because hitting a memory limit means OOMKill, and a
+          # killed secrets server is worse than an over-scheduled node.
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+        securityContext:
+          # The image declares USER 65532:65532 for the same reason — stated
+          # here too so the contract is visible in the manifest and a
+          # rebuilt image cannot silently change it.
+          runAsNonRoot: true
+          runAsUser: 65532
+          runAsGroup: 65532
+          allowPrivilegeEscalation: false
+          # Nothing is written at runtime with COFFER_DB_DRIVER=postgres:
+          # the schema already exists, logs go to stdout, and Argon2
+          # allocates memory rather than files. Making the root filesystem
+          # read-only means a stray write surfaces as a log line instead of
+          # as disk filling up.
+          #
+          # Set this to false, and give the container a volume at
+          # /var/lib/coffer, if you ever move this deployment onto sqlite —
+          # the image ships that directory writable for exactly that case,
+          # and readOnlyRootFilesystem would override it.
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+          seccompProfile:
+            type: RuntimeDefault
+        volumeMounts:
+        # The only writable path. Tmpfs, so nothing survives a restart and
+        # nothing accumulates on the node. It exists for TLS session tickets
+        # and any scratch the Go runtime needs; with readOnlyRootFilesystem
+        # set and no volume, those writes would fail.
+        - name: tmp
+          mountPath: /tmp
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 64Mi
+      imagePullSecrets:
+      - name: harbor-registry-secret
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: $SITE_NAME-svc
+  namespace: default
+  labels:
+    app: $SITE_NAME
+spec:
+  type: ClusterIP
+  selector:
+    app: $SITE_NAME
+  ports:
+  - name: http
+    port: 80
+    targetPort: http
+    protocol: TCP
+
+---
+# A voluntary disruption (node drain) must never take the secrets server
+# below one serving pod. A no-op for ArgoCD, which deletes and recreates
+# rather than drains, but it is what protects a real cluster maintenance
+# window — and during one, every deploy script in the cluster is still
+# trying to read credentials.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: $SITE_NAME
+  namespace: default
+  labels:
+    app: $SITE_NAME
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: $SITE_NAME
+
+---
+# Traefik, matching the sibling clusters: k3s terminates TLS at the
+# `websecure` entryPoint via cert-manager, so there is no TLS block and no
+# cert secret in this manifest. The host has to exist in DNS and in the
+# certificate.
+#
+# If your cluster runs nginx instead of Traefik, swap this document for the
+# networking.k8s.io/v1 Ingress block at the end of this file.
+#
+# There is deliberately no path-based routing and no strip-prefix middleware:
+# keyring and the API both speak absolute paths (/api/v1/..., /healthz), so
+# the ingress is a plain host match. Rewriting the path here would make the
+# server see something different from what the client sent — the same class
+# of mismatch the path validation in internal/paths exists to prevent, one
+# layer further out.
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: $SITE_NAME
+  namespace: default
+  labels:
+    app: $SITE_NAME
+spec:
+  entryPoints:
+  - web
+  routes:
+  - match: Host(`$SITE_NAME.$PLATFORM.$DOMAIN_NAME`)
+    kind: Rule
+    services:
+    - name: $SITE_NAME-svc
+      port: 80
+
+---
+# nginx alternative to the IngressRoute above — enable this INSTEAD of it if
+# your cluster runs ingress-nginx rather than Traefik.
+#
+# apiVersion: networking.k8s.io/v1
+# kind: Ingress
+# metadata:
+#   name: $SITE_NAME
+#   namespace: default
+#   labels:
+#     app: $SITE_NAME
+#   annotations:
+#     nginx.ingress.kubernetes.io/ssl-redirect: "true"
+#     # A secret value plus a small JSON envelope is well under a kilobyte;
+#     # 1m is generous headroom for a batch of them, not a sign of large
+#     # payloads. Reads are the only long-lived operation and they are
+#     # single-request.
+#     nginx.ingress.kubernetes.io/proxy-body-size: "1m"
+#     nginx.ingress.kubernetes.io/proxy-read-timeout: "60"
+#     nginx.ingress.kubernetes.io/proxy-send-timeout: "60"
+# spec:
+#   ingressClassName: nginx
+#   tls:
+#     - hosts:
+#         - $SITE_NAME.$PLATFORM.$DOMAIN_NAME
+#       secretName: $SITE_NAME-tls
+#   rules:
+#     - host: $SITE_NAME.$PLATFORM.$DOMAIN_NAME
+#       http:
+#         paths:
+#           - path: /
+#             pathType: Prefix
+#             backend:
+#               service:
+#                 name: $SITE_NAME-svc
+#                 port:
+#                   number: 80
+
+---
+# Optional: scale on CPU instead of editing `replicas` by hand. Needs a
+# metrics server (metrics-server or the Prometheus adapter) in the cluster —
+# without one the HPA reports <unknown> and silently never scales.
+#
+# Before raising maxReplicas, check the connection limit on the pooled
+# Postgres endpoint: this server opens a connection per query and a burst of
+# logins multiplies it.
+#
+# apiVersion: autoscaling/v2
+# kind: HorizontalPodAutoscaler
+# metadata:
+#   name: $SITE_NAME
+#   namespace: default
+#   labels:
+#     app: $SITE_NAME
+# spec:
+#   scaleTargetRef:
+#     apiVersion: apps/v1
+#     kind: Deployment
+#     name: $SITE_NAME
+#   minReplicas: 2
+#   maxReplicas: 6
+#   metrics:
+#     - type: Resource
+#       resource:
+#         name: cpu
+#         target:
+#           type: Utilization
+#           averageUtilization: 70

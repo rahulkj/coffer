@@ -1,0 +1,357 @@
+package cli
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+)
+
+// version is stamped at build time:
+//
+//	go build -ldflags "-X github.com/rahulkj/coffer/internal/cli.version=v1.2.3"
+//
+// A zero value means a local build, and every output that shows it prints
+// "dev" rather than an empty string — an unlabelled version is worse than a
+// placeholder, because it cannot be told from a rendering bug.
+var version = "dev"
+
+// command is one entry in the dispatch table.
+type command struct {
+	name    string
+	summary string
+	run     func(fs *flag.FlagSet, args []string) error
+	// admin marks commands that only an administrator can use. The marker
+	// exists to group them in `--help`, not to enforce anything client-side:
+	// a client-side check would be a suggestion the server already enforces,
+	// and pretending otherwise would leave a real gap the moment someone
+	// sets COFFER_TOKEN by hand.
+	admin bool
+}
+
+var commands = []command{
+	{"login", "authenticate and store a session", cmdLogin, false},
+	{"logout", "revoke the stored session", cmdLogout, false},
+	{"whoami", "who am I, and what am I granted", cmdWhoami, false},
+	{"status", "server health and this client's configuration", cmdStatus, false},
+
+	{"set", "save a secret at a path", cmdSet, false},
+	{"get", "fetch a secret by path", cmdGet, false},
+	{"rm", "delete a secret by path", cmdRm, false},
+	{"ls", "list the secrets you can see", cmdLs, false},
+
+	{"users", "list, create, inspect and remove users", cmdUsers, true},
+	{"audit", "the access log: who did what, to which path", cmdAudit, true},
+	{"keygen", "generate a master encryption key", cmdKeygen, false},
+}
+
+// Run executes keyring and returns the process exit code.
+//
+// It returns an int rather than calling os.Exit so that the whole CLI is
+// testable: a test can drive a command, capture its output, and assert on
+// the code, without a subprocess. os.Exit happens in exactly one place —
+// cmd/keyring/main.go.
+func Run(args []string) int {
+	initColor()
+
+	// Global flags may appear before or after the sub-command, so they are
+	// pulled out first and the sub-command sees only its own.
+	rest, global, err := extractGlobals(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s %v\n\n", red("error:"), err)
+		return 2
+	}
+	if global.help {
+		usage()
+		return 0
+	}
+	if global.version {
+		fmt.Println(version)
+		return 0
+	}
+	// Reset rather than mutate: `out` is package-level, so a Run that only
+	// ever set JSON when a flag was present would carry it into the next
+	// call — which is invisible in production (one command per process)
+	// and is exactly how a test that ran `ls --json` then `get --raw`
+	// found a JSON document where a bare value belonged.
+	out = Output{
+		JSON: global.json || os.Getenv("COFFER_JSON") == "1",
+	}
+	if global.noColor {
+		useColor = false
+	}
+	if global.server != "" {
+		// Stated as an environment override rather than a field mutation,
+		// so it reaches loadConfig the same way COFFER_SERVER does and
+		// there is one precedence rule instead of two.
+		_ = os.Setenv("COFFER_SERVER", strings.TrimRight(global.server, "/"))
+	}
+
+	if len(rest) == 0 {
+		usage()
+		return 0
+	}
+
+	name := rest[0]
+	for _, c := range commands {
+		if c.name != name {
+			continue
+		}
+		fs := flag.NewFlagSet("keyring "+c.name, flag.ContinueOnError)
+		fs.SetOutput(os.Stderr)
+		fs.Usage = func() {
+			fmt.Fprintf(os.Stderr, "Usage: keyring %s [flags]\n\n  %s\n\nFlags:\n", c.name, c.summary)
+			fs.PrintDefaults()
+		}
+		// The command parses its own flags, AFTER defining them. Parsing
+		// here instead would be a bug that only shows up on the second
+		// word of an invocation: this flag set is still empty at this
+		// point, so reorderArgs cannot tell a boolean from a
+		// value-taking flag, and `keyring get path --raw` fails with
+		// "flag provided but not defined" — which is exactly what it did
+		// until a smoke test caught it.
+		//
+		// Exit codes still follow the same rule: 2 for a bad invocation,
+		// 1 for a command that ran and was refused, 0 for success.
+		err := c.run(fs, rest[1:])
+		switch {
+		case err == nil:
+			return 0
+		case errors.Is(err, flag.ErrHelp):
+			// The flag package has already printed the usage text.
+			return 0
+		case isUsageError(err):
+			fmt.Fprintf(os.Stderr, "%s %v\n", red("error:"), err)
+			return 2
+		default:
+			fmt.Fprintf(os.Stderr, "%s %v\n", red("error:"), err)
+			return 1
+		}
+	}
+
+	fmt.Fprintf(os.Stderr, "%s unknown command %q\n\n", red("error:"), name)
+	usage()
+	return 2
+}
+
+// usageError marks a failure that is the caller's invocation, not the
+// command's execution. The exit code differs (2 vs 1) because scripts branch
+// on it: 1 means "I tried and the server said no", 2 means "you did not ask
+// for a real thing".
+type usageError struct{ err error }
+
+func (e *usageError) Error() string { return e.err.Error() }
+func (e *usageError) Unwrap() error { return e.err }
+
+func usagef(format string, args ...any) error {
+	return &usageError{err: fmt.Errorf(format, args...)}
+}
+
+func isUsageError(err error) bool {
+	var ue *usageError
+	return errors.As(err, &ue)
+}
+
+// usage prints the top-level help.
+func usage() {
+	fmt.Printf("%s %s\n\n", bold("keyring"), dim("the Coffer secrets command line"))
+	fmt.Println("Usage:")
+	fmt.Println("  keyring <command> [flags]")
+	fmt.Println()
+
+	fmt.Println(bold("Sessions:"))
+	printCommands(func(c command) bool { return !c.admin && isSession(c.name) })
+	fmt.Println()
+	fmt.Println(bold("Secrets:"))
+	printCommands(func(c command) bool { return isSecret(c.name) })
+	fmt.Println()
+	fmt.Println(bold("Administration:"))
+	printCommands(func(c command) bool { return c.admin })
+
+	fmt.Println()
+	fmt.Println(bold("Global flags:"))
+	fmt.Println("  --json           machine-readable output")
+	fmt.Println("  --server URL     server to talk to (overrides the stored one)")
+	fmt.Println("  --no-color       never colorize")
+	fmt.Println("  --version        print the version")
+	fmt.Println()
+	fmt.Println(bold("Environment:"))
+	fmt.Println("  COFFER_SERVER    server URL (overrides the stored one)")
+	fmt.Println("  COFFER_TOKEN     bearer token, instead of logging in")
+	fmt.Println("  COFFER_USERNAME  username for `login`, to skip the prompt")
+	fmt.Println("  COFFER_PASSWORD  password for `login`, to skip the prompt")
+	fmt.Println("  COFFER_CONFIG    path to the config file")
+	fmt.Println("  COFFER_JSON=1    same as --json")
+	fmt.Println("  COFFER_INSECURE=1  skip TLS verification (lab/self-signed only)")
+	fmt.Println("  NO_COLOR=1       same as --no-color")
+	fmt.Println()
+	fmt.Println(bold("Examples:"))
+	fmt.Println("  keyring login --server https://coffer.internal --user alice")
+	fmt.Println("  keyring set services/api/db/password            # reads stdin")
+	fmt.Println("  keyring get services/api/db/password --raw | psql ...")
+	fmt.Println("  keyring ls /services --recursive")
+	fmt.Println("  keyring set services/api/db/password --file ./pwd.txt")
+	fmt.Println("  keyring audit --limit 50 --json | jq '.entries[] | select(.outcome==\"deny\")'")
+	fmt.Println()
+	fmt.Println(dim("Config: " + configPath()))
+}
+
+func printCommands(keep func(command) bool) {
+	for _, c := range commands {
+		if keep(c) {
+			fmt.Printf("  %-10s %s\n", c.name, dim(c.summary))
+		}
+	}
+}
+
+func isSession(name string) bool {
+	switch name {
+	case "login", "logout", "whoami", "status", "keygen":
+		return true
+	}
+	return false
+}
+
+func isSecret(name string) bool {
+	switch name {
+	case "set", "get", "rm", "ls":
+		return true
+	}
+	return false
+}
+
+// ---------------------------------------------------------------------------
+// Argument plumbing
+// ---------------------------------------------------------------------------
+
+type globalFlags struct {
+	json    bool
+	noColor bool
+	server  string
+	help    bool
+	version bool
+}
+
+// extractGlobals pulls the flags that belong to `keyring` itself out of the
+// argument list, so `keyring get x --server X` and `keyring --server X get x`
+// behave the same.
+func extractGlobals(args []string) ([]string, globalFlags, error) {
+	var global globalFlags
+	var rest []string
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch arg {
+		case "-h", "--help", "help":
+			// Only a global help request when no sub-command has been
+			// named yet. After one, `-h` belongs to it and must reach
+			// the sub-command's own flag set, which has its own text.
+			if len(rest) == 0 {
+				global.help = true
+			} else {
+				rest = append(rest, arg)
+			}
+		case "-v", "--version", "version":
+			if len(rest) == 0 {
+				global.version = true
+			} else {
+				rest = append(rest, arg)
+			}
+		case "--json":
+			global.json = true
+		case "--no-color", "--no-colour":
+			global.noColor = true
+		case "--server", "--url":
+			if i+1 >= len(args) {
+				return nil, global, fmt.Errorf("%s needs a value, e.g. --server https://coffer.internal", arg)
+			}
+			global.server = args[i+1]
+			i++
+		default:
+			rest = append(rest, arg)
+		}
+	}
+	return rest, global, nil
+}
+
+// reorderArgs moves flags ahead of positional arguments.
+//
+// Go's flag package stops parsing at the first non-flag token, so
+// `keyring get path --raw` would silently ignore --raw. Nobody expects that,
+// so the flags are lifted to the front first. A flag's value travels with it
+// unless the flag is boolean, which is what decides where a value ends.
+func reorderArgs(fs *flag.FlagSet, args []string) []string {
+	var flags, positional []string
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			// Everything after -- is positional, and the terminator is
+			// KEPT in the output. Dropping it would mean a path like
+			// `-prod` reached the flag parser as `-prod`, which it
+			// reports as "flag provided but not defined" — so the one
+			// mechanism for naming an awkward path would not work. The
+			// flag package consumes `--` itself when it sees it.
+			positional = append(positional, "--")
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			positional = append(positional, arg)
+			continue
+		}
+
+		name := strings.TrimLeft(arg, "-")
+		inline := strings.Contains(name, "=")
+		if inline {
+			name = strings.SplitN(name, "=", 2)[0]
+		}
+
+		flags = append(flags, arg)
+		if inline {
+			continue
+		}
+		// A non-boolean flag consumes the next token as its value.
+		if f := fs.Lookup(name); f != nil && !isBoolFlag(f) && i+1 < len(args) {
+			i++
+			flags = append(flags, args[i])
+		}
+	}
+	return append(flags, positional...)
+}
+
+func isBoolFlag(f *flag.Flag) bool {
+	b, ok := f.Value.(interface{ IsBoolFlag() bool })
+	return ok && b.IsBoolFlag()
+}
+
+// parseFlags is what every command calls as its first statement, once its
+// own flags are defined.
+//
+// It does two things the flag package does not do for you: it reorders flags
+// ahead of positionals so `keyring get path --raw` works, and it turns a
+// parse failure into a usageError so the process exits 2 rather than 1. The
+// distinction matters to scripts — 2 means "you did not ask for a real
+// thing", 1 means "you did, and something said no".
+//
+// flag.ErrHelp is passed through untouched so Run can return 0 for it: the
+// flag package has already printed the usage text by then, and wrapping the
+// error would print the command's failure line under its own help.
+func parseFlags(fs *flag.FlagSet, args []string) error {
+	if err := fs.Parse(reorderArgs(fs, args)); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return err
+		}
+		return usagef("%v", err)
+	}
+	return nil
+}
+
+// sortStrings is used where the server's ordering is not itself meaningful,
+// so two runs of the same command produce identical bytes and a diff of their
+// output is readable.
+func sortStrings(s []string) {
+	sort.Strings(s)
+}

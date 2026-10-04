@@ -1,0 +1,468 @@
+// Package store is the persistence layer for secrets, users, grants, tokens
+// and the audit log.
+//
+// One implementation serves both Postgres and SQLite. That is possible
+// because every difference between the two is confined to three places, and
+// the package keeps them there on purpose:
+//
+//  1. **DDL** — `schemaFor` returns a whole schema per driver. SQLite has no
+//     `BYTEA` and Postgres has no `AUTOINCREMENT`, so sharing a schema string
+//     would mean a dialect conditionals scattered through the DDL.
+//  2. **Placeholders** — queries are written once with `?` and rewritten to
+//     `$1..$n` for Postgres by `rebind`. Every call site goes through it.
+//  3. **Conflict handling** — `ON CONFLICT ... DO UPDATE` is understood by
+//     both, so the upsert is shared rather than forked.
+//
+// What is deliberately NOT portable: `INSERT OR IGNORE`, `RETURNING` with a
+// different syntax, and `||` string concatenation in SQL. None are used.
+// Timestamps are stored as RFC3339 UTC text rather than either driver's
+// native type — both sort correctly as text, and it removes the
+// `time.Time`/`TEXT` conversion that differs between the two drivers.
+//
+// The store never sees plaintext. Secrets arrive already sealed and leave as
+// ciphertext; `internal/crypto` is the only package that knows the
+// difference. If that ever changes, the boundary has moved, not the schema.
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	// Two drivers, one blank import each. modernc.org/sqlite is a pure-Go
+	// reimplementation, chosen over mattn/go-sqlite3 specifically so the
+	// Docker build needs no cgo and cross-compiles for arm64 — see the
+	// Dockerfile's note on why that matters for the multi-arch build.
+	_ "github.com/jackc/pgx/v5/stdlib"
+	_ "modernc.org/sqlite"
+)
+
+var (
+	// ErrNotFound is the single "no such row" signal. Callers match it with
+	// errors.Is rather than comparing driver messages, which differ.
+	ErrNotFound = errors.New("not found")
+	// ErrConflict means a row already exists where one was being created.
+	ErrConflict = errors.New("already exists")
+)
+
+// Driver names.
+const (
+	DriverPostgres = "postgres"
+	DriverSQLite   = "sqlite"
+)
+
+// Store wraps a *sql.DB pinned to one dialect.
+type Store struct {
+	db      *sql.DB
+	driver  string
+	nowFunc func() time.Time
+}
+
+// now returns the current UTC time in the format every timestamp column
+// uses. RFC3339 with seconds is lexicographically ordered, so string
+// comparison in SQL is chronological — which is what lets the audit log be
+// ORDER BY'd without a date cast in either dialect.
+func (s *Store) now() string {
+	return s.nowFunc().UTC().Format(time.RFC3339)
+}
+
+// Open connects and migrates.
+//
+// driver is "postgres" (or "pg") or "sqlite". For SQLite, dsn is a file
+// path; ":memory:" is accepted and used by the tests. For Postgres it is a
+// standard connection URL.
+func Open(ctx context.Context, driver, dsn string) (*Store, error) {
+	switch driver {
+	case "pg", "postgres", "PostgreSQL":
+		driver = DriverPostgres
+	case "sqlite", "sqlite3":
+		driver = DriverSQLite
+	default:
+		return nil, fmt.Errorf("unknown database driver %q (want postgres or sqlite)", driver)
+	}
+
+	// The name database/sql looks up must be the one the driver package
+	// registered, which is not the same as the one we want to report.
+	// pgx's stdlib registers as "pgx"; passing "postgres" here fails every
+	// boot with an unknown-driver error — a path the sqlite-only smoke test
+	// never exercises.
+	driverName := driver
+	if driverName == DriverPostgres {
+		driverName = "pgx"
+	}
+
+	db, err := sql.Open(driverName, dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open database: %w", err)
+	}
+
+	switch driver {
+	case DriverPostgres:
+		// Conservative pool: a secrets API is not throughput-bound, and an
+		// unbounded pool against a small managed Postgres is how a burst of
+		// requests exhausts the server's connection limit.
+		db.SetMaxOpenConns(10)
+		db.SetMaxIdleConns(5)
+		db.SetConnMaxLifetime(30 * time.Minute)
+	case DriverSQLite:
+		// SQLite allows one writer. More connections do not add parallelism;
+		// they add SQLITE_BUSY errors. One connection with a busy timeout
+		// serializes writes cleanly.
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
+		db.SetConnMaxLifetime(0)
+		if dsn != ":memory:" && !strings.Contains(dsn, "mode=memory") {
+			// WAL lets readers proceed during a write. It is a no-op for
+			// in-memory databases, hence the guard.
+			if _, err := db.Exec(`PRAGMA journal_mode=WAL`); err != nil {
+				db.Close()
+				return nil, fmt.Errorf("enable WAL: %w", err)
+			}
+		}
+		if _, err := db.Exec(`PRAGMA busy_timeout=5000`); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("set busy timeout: %w", err)
+		}
+		if _, err := db.Exec(`PRAGMA foreign_keys=ON`); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("enable foreign keys: %w", err)
+		}
+	}
+
+	s := &Store{db: db, driver: driver, nowFunc: time.Now}
+	if err := s.Migrate(ctx); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// Close releases the connection pool.
+func (s *Store) Close() error { return s.db.Close() }
+
+// Driver reports which dialect is in use, for the health endpoint and logs.
+func (s *Store) Driver() string { return s.driver }
+
+// Ping checks the database is reachable. Used by /readyz, which must answer
+// 503 rather than 200 while the database is down.
+func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
+
+// rebind converts `?` placeholders to Postgres `$n`.
+//
+// Every query in this package is written with `?` and passes through here.
+// The scan for `?` skips quoted strings and dollar-quoted bodies so a literal
+// question mark inside SQL text — a JSONB operator, a LIKE pattern — is not
+// mistaken for a placeholder.
+func (s *Store) rebind(query string) string {
+	if s.driver != DriverPostgres {
+		return query
+	}
+	var b strings.Builder
+	b.Grow(len(query) + 8)
+	n := 0
+	inSingle, inDouble, inLine := false, false, false
+	for i := 0; i < len(query); i++ {
+		c := query[i]
+		switch {
+		case inLine:
+			b.WriteByte(c)
+			if c == '\n' {
+				inLine = false
+			}
+		case inSingle:
+			b.WriteByte(c)
+			if c == '\'' {
+				// '' is an escaped quote, not a terminator.
+				if i+1 < len(query) && query[i+1] == '\'' {
+					b.WriteByte(query[i+1])
+					i++
+				} else {
+					inSingle = false
+				}
+			}
+		case inDouble:
+			b.WriteByte(c)
+			if c == '"' {
+				inDouble = false
+			}
+		case c == '-' && i+1 < len(query) && query[i+1] == '-':
+			b.WriteByte(c)
+			inLine = true
+		case c == '\'':
+			b.WriteByte(c)
+			inSingle = true
+		case c == '"':
+			b.WriteByte(c)
+			inDouble = true
+		case c == '?':
+			n++
+			fmt.Fprintf(&b, "$%d", n)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+// ---------------------------------------------------------------------------
+// Domain types
+// ---------------------------------------------------------------------------
+
+// Role of a user. Admin is the only role that manages users and grants; the
+// distinction is coarse on purpose — finer-grained access is expressed by
+// grants on paths, not by a role ladder.
+type Role string
+
+const (
+	RoleAdmin Role = "admin"
+	RoleUser  Role = "user"
+)
+
+// User is a login identity. PasswordHash is never returned by any API
+// handler; it exists here so the auth path can verify against it.
+type User struct {
+	ID           string    `json:"id"`
+	Username     string    `json:"username"`
+	PasswordHash string    `json:"-"`
+	Role         Role      `json:"role"`
+	Disabled     bool      `json:"disabled"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+// Grant is a path-prefix permission for one user.
+//
+// Read and write are separate because a CI runner that deploys a config
+// needs to read secrets it must never be able to change, and a human who
+// rotates a credential needs write without necessarily needing to read every
+// value under the prefix.
+type Grant struct {
+	UserID    string    `json:"user_id"`
+	Prefix    string    `json:"prefix"`
+	CanRead   bool      `json:"can_read"`
+	CanWrite  bool      `json:"can_write"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// Token is a bearer credential's server-side record. TokenHash is the only
+// representation of the token that exists here.
+type Token struct {
+	ID         string     `json:"id"`
+	UserID     string     `json:"user_id"`
+	TokenHash  string     `json:"-"`
+	CreatedAt  time.Time  `json:"created_at"`
+	ExpiresAt  time.Time  `json:"expires_at"`
+	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
+	Revoked    bool       `json:"revoked"`
+}
+
+// SecretMeta is a secret's non-secret metadata — everything a `keyring ls`
+// or the audit log may show without decrypting anything.
+type SecretMeta struct {
+	Path      string    `json:"path"`
+	Version   int       `json:"version"`
+	KeyID     string    `json:"key_id"`
+	Note      string    `json:"note,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+	UpdatedBy string    `json:"updated_by"`
+}
+
+// Secret is a stored record including ciphertext. It is internal to the
+// server; no handler writes it to a response without decrypting it first.
+type Secret struct {
+	SecretMeta
+	WrappedDEK []byte
+	Nonce      []byte
+	Ciphertext []byte
+}
+
+// AuditEntry records that something happened. It never contains a secret
+// value — only the path, the actor and the outcome. The audit log is what
+// makes "nobody can steal the secrets" checkable rather than assumed.
+type AuditEntry struct {
+	ID         int64     `json:"id"`
+	At         time.Time `json:"at"`
+	Actor      string    `json:"actor"`
+	Action     string    `json:"action"`
+	Path       string    `json:"path,omitempty"`
+	RemoteAddr string    `json:"remote_addr,omitempty"`
+	Outcome    string    `json:"outcome"`
+}
+
+// ---------------------------------------------------------------------------
+// Schema
+// ---------------------------------------------------------------------------
+
+// schemaFor returns the full DDL for a driver.
+//
+// Written per dialect rather than shared, because the shared parts would be
+// 80% identical and the 20% that differs (BYTEA/BLOB, autoincrement,
+// boolean handling) would need conditionals inside the statements anyway.
+// Booleans are stored as 0/1 integers in both, which is the one type that
+// portably avoids Postgres' `true` literal and SQLite's lack of a boolean.
+func schemaFor(driver string) string {
+	blob := "BLOB"
+	autoInc := "INTEGER PRIMARY KEY AUTOINCREMENT"
+	if driver == DriverPostgres {
+		blob = "BYTEA"
+		autoInc = "BIGSERIAL PRIMARY KEY"
+	}
+
+	return fmt.Sprintf(`
+CREATE TABLE IF NOT EXISTS users (
+    id            TEXT PRIMARY KEY,
+    username      TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    role          TEXT NOT NULL DEFAULT 'user',
+    disabled      INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS grants (
+    user_id    TEXT NOT NULL,
+    prefix     TEXT NOT NULL,
+    can_read   INTEGER NOT NULL DEFAULT 0,
+    can_write  INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, prefix)
+);
+
+CREATE TABLE IF NOT EXISTS tokens (
+    id           TEXT PRIMARY KEY,
+    user_id      TEXT NOT NULL,
+    token_hash   TEXT NOT NULL UNIQUE,
+    created_at   TEXT NOT NULL,
+    expires_at   TEXT NOT NULL,
+    last_used_at TEXT,
+    revoked      INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS secrets (
+    path        TEXT PRIMARY KEY,
+    version     INTEGER NOT NULL DEFAULT 1,
+    key_id      TEXT NOT NULL,
+    wrapped_dek %[1]s NOT NULL,
+    nonce       %[1]s NOT NULL,
+    ciphertext  %[1]s NOT NULL,
+    note        TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    updated_by  TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id          %[2]s,
+    at          TEXT NOT NULL,
+    actor       TEXT NOT NULL,
+    action      TEXT NOT NULL,
+    path        TEXT NOT NULL DEFAULT '',
+    remote_addr TEXT NOT NULL DEFAULT '',
+    outcome     TEXT NOT NULL
+);
+
+-- The audit log is append-only and read newest-first, so this index is what
+-- keeps the audit listing a range scan rather than a sort.
+CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log (at);
+CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit_log (actor);
+CREATE INDEX IF NOT EXISTS idx_secrets_updated ON secrets (updated_at);
+CREATE INDEX IF NOT EXISTS idx_tokens_user ON tokens (user_id);
+CREATE INDEX IF NOT EXISTS idx_tokens_expires ON tokens (expires_at);
+`, blob, autoInc)
+}
+
+// Migrate applies the schema. It is idempotent — every statement is
+// IF NOT EXISTS — so it runs on every boot.
+//
+// There is no migration table and no migration job. The schema for this
+// application is created by the process that owns it, on every start, which
+// is what keeps a rolling deploy from needing a PreSync hook. (A hook that
+// read the ConfigMap or Secret created by its own sync deadlocked a sibling
+// project for hours; see ci/README.md in that repo. Not having a hook is the
+// cheaper version of that lesson.)
+func (s *Store) Migrate(ctx context.Context) error {
+	stmts := strings.Split(schemaFor(s.driver), ";")
+	for _, stmt := range stmts {
+		stmt = strings.TrimSpace(stmt)
+		if stmt == "" {
+			continue
+		}
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("migrate: %w\nstatement: %s", err, stmt)
+		}
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+// isNotFound maps a driver error to ErrNotFound. SQLite and Postgres report
+// missing rows differently, and every caller wants the same answer.
+func isNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return true
+	}
+	// Postgres unique violations on a natural key look like conflicts, not
+	// not-found; those are handled by isConflict.
+	return false
+}
+
+func isConflict(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return false
+	}
+	msg := err.Error()
+	// Postgres: ERROR: duplicate key value violates unique constraint
+	// SQLite:   UNIQUE constraint failed: users.username
+	return strings.Contains(msg, "duplicate key value") ||
+		strings.Contains(msg, "UNIQUE constraint failed") ||
+		strings.Contains(msg, "constraint failed")
+}
+
+// parseTime reads an RFC3339 timestamp column. A malformed stored value
+// returns the zero time rather than an error, so one bad row cannot make an
+// entire listing fail.
+func parseTime(s string) time.Time {
+	if s == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+// parseNullTime reads a nullable timestamp.
+func parseNullTime(s sql.NullString) *time.Time {
+	if !s.Valid || s.String == "" {
+		return nil
+	}
+	t, err := time.Parse(time.RFC3339, s.String)
+	if err != nil {
+		return nil
+	}
+	return &t
+}
+
+// boolToInt keeps the 0/1 representation in one place. Both dialects store
+// booleans as integers; Postgres has no `true` literal that SQLite accepts
+// and SQLite has no boolean type, so 0/1 is the one encoding both agree on.
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}

@@ -1,0 +1,96 @@
+# coffer — local development services.
+#
+#   make dev-up      # start Postgres and wait for it to be ready
+#   make run         # run cofferd against it
+#   make dev-down    # stop it
+#
+# Only Postgres is here, deliberately. cofferd itself is not a compose
+# service: running the server in a container while you edit it means a
+# rebuild cycle for every change to a program whose tests take 30 seconds,
+# and it hides the two things most worth seeing locally — the startup log
+# line that prints the bootstrap password, and the port that failed to bind.
+#
+# The image is the stock Postgres one, pinned to a major version rather than
+# `latest`: `latest` moving under you is how a schema that worked yesterday
+# starts refusing a migration for a column type that changed.
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: coffer-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: coffer
+      POSTGRES_PASSWORD: coffer
+      POSTGRES_DB: coffer
+    ports:
+      # Bound to loopback. A development database with a well-known
+      # password on 0.0.0.0 is found by the next port scan of whatever
+      # network this machine is on — and this one holds encrypted secrets
+      # plus the keys' key, which is the exact combination worth being
+      # careful about even locally.
+      - "127.0.0.1:5432:5432"
+    volumes:
+      # A named volume, not a bind mount: the data survives a
+      # `docker compose down`, which is what you want while iterating, and
+      # `down -v` (make dev-down does not do this) is the explicit way to
+      # throw it away.
+      - coffer-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # The image ships pg_isready, so this needs no shell of our own —
+      # and a compose healthcheck is what `make dev-up` actually waits
+      # on, rather than a sleep that is either too short or too long.
+      test: ["CMD-SHELL", "pg_isready -U coffer -d coffer"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  # The server, off by default. `docker compose --profile app up` starts it
+  # alongside Postgres; without the profile it does not exist, which is why
+  # `make dev-up` can start just the database.
+  #
+  # It is here at all so that the two-service path (server + database on a
+  # shared network, DATABASE_URL pointing at a hostname rather than
+  # localhost) can be exercised without a cluster — a connection string bug
+  # shows up in the first `docker compose up` rather than in a pod.
+  app:
+    profiles: ["app"]
+    build:
+      context: .
+      args:
+        VERSION: dev
+    image: coffer:local
+    container_name: coffer-server
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      COFFER_LISTEN: ":8080"
+      COFFER_DB_DRIVER: postgres
+      # `postgres` here, not localhost: inside the compose network the
+      # database is reachable by service name, and this is the one place
+      # that difference is easy to get right.
+      DATABASE_URL: postgres://coffer:coffer@postgres:5432/coffer?sslmode=disable
+      COFFER_MASTER_KEY: ${COFFER_MASTER_KEY:?run `make keygen` and export COFFER_MASTER_KEY}
+      COFFER_ACTIVE_KEY_ID: ${COFFER_ACTIVE_KEY_ID:-k1}
+      COFFER_OLD_KEYS: ${COFFER_OLD_KEYS:-}
+      COFFER_ADMIN_PASSWORD: ${COFFER_ADMIN_PASSWORD:-}
+      COFFER_TOKEN_TTL: 12h
+      COFFER_LOG_LEVEL: ${COFFER_LOG_LEVEL:-info}
+    ports:
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      # The binary's own subcommand — the image is `scratch`, so there is
+      # no shell and no curl in it. This is the same probe the Dockerfile
+      # declares and the same one `cofferd healthcheck` implements, so a
+      # regression in it fails here and in CI and in the image, not in one
+      # of the three.
+      test: ["/cofferd", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  coffer-pgdata:
