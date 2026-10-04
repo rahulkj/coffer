@@ -1,5 +1,10 @@
 # Coffer
 
+![Build & Deploy](https://github.com/rahulkj/coffer/actions/workflows/deploy.yml/badge.svg)
+![Stars](https://img.shields.io/github/stars/rahulkj/coffer?style=flat)
+![Go Version](https://img.shields.io/github/go-mod/go-version/rahulkj/coffer)
+![License](https://img.shields.io/github/license/rahulkj/coffer)
+
 **Coffer** *(n.)* — a small, strongly made box for holding valuables.
 
 Coffer is an encrypted secrets store: a Go server (`cofferd`) that keeps every
