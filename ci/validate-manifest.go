@@ -372,6 +372,13 @@ func (c *checker) checkWorkload() {
 	}
 	ctr := containers[0]
 
+	// An empty replicas value ($REPLICAS substituted empty when the view is
+	// missing in the repo variables) renders as `replicas: ` and each cluster
+	// then happily schedules zero new pods on the next change.
+	if deploy.Spec.Replicas == nil || *deploy.Spec.Replicas < 1 {
+		c.fail("Deployment must declare replicas: >= 1 — check REPLICAS was substituted")
+	}
+
 	// The image is the one value envsubst silently empties on a typo. An
 	// empty image is rejected by the API server, but a `:latest` or a
 	// dangling tag is accepted and then resolves to something nobody

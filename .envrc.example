@@ -90,6 +90,11 @@ export COFFER_LISTEN=':8080'
 export COFFER_TOKEN_TTL=12h
 export COFFER_LOG_LEVEL=info
 
+# Number of pods for `make render`/`ci/build-deploy.sh`. CI uses
+# `vars.REPLICAS`, falling back to 2 — set the same value is the usual
+# case; keep it at >= 1, always.
+export REPLICAS=2
+
 # Local development against a file instead of Postgres.
 # export DB_DRIVER=sqlite
 # export COFFER_SQLITE_PATH=./coffer.db

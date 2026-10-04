@@ -325,7 +325,7 @@ jobs:
           IMAGE: ${{ vars.HARBOR_REGISTRY_URL }}/${{ vars.HARBOR_PROJECT }}/${{ vars.IMAGE_NAME }}:${{ github.sha }}
           SITE_NAME: ${{ vars.SITE_NAME }}
           DOMAIN_NAME: ${{ vars.DOMAIN_NAME }}
-          REPLICAS: ${{vars.REPLICAS}}
+          REPLICAS: ${{ vars.REPLICAS || '2' }}
           DB_DRIVER: ${{ vars.DB_DRIVER }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           COFFER_MASTER_KEY: ${{ secrets.COFFER_MASTER_KEY }}
