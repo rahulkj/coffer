@@ -64,4 +64,9 @@ vendor/
 # template.
 /tmp/
 rendered*.yaml
+
+# Local CI jobs write their per-platform image exports here; they are build
+# artifacts of `deploy.yml`'s verify step and would otherwise show up as
+# untracked binaries in git status.
+image-export/
 *.rendered.yaml
