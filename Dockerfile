@@ -93,7 +93,7 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
       CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
         -trimpath \
         -ldflags "-s -w \
-          -X github.com/rahulkj/coffer/cmd/cofferd.version=${VERSION} \
+          -X main.version=${VERSION} \
           -X github.com/rahulkj/coffer/internal/cli.version=${VERSION}" \
         -o "/out/${pkg}" "./cmd/${pkg}"; \
     done

@@ -193,6 +193,8 @@ func usage() {
 	fmt.Println("  keyring get services/api/db/password --raw | psql ...")
 	fmt.Println("  keyring ls /services --recursive")
 	fmt.Println("  keyring set services/api/db/password --file ./pwd.txt")
+	fmt.Println("  keyring set services/tls/server --field cert=cert.pem --field key=key.pem --field ca=ca.pem")
+	fmt.Println("  keyring set services/app/db-admin --username dbadmin --password ...")
 	fmt.Println("  keyring audit --limit 50 --json | jq '.entries[] | select(.outcome==\"deny\")'")
 	fmt.Println()
 	fmt.Println(dim("Config: " + configPath()))

@@ -161,12 +161,36 @@ Administration:
 Per-command:
 
 * `get --raw` — the value only, with **no trailing newline**
-* `get --field value` — one field of a JSON document
+* `get --field value` — one field of a JSON document (metadata field, or, falling through to the stored value when that holds a JSON object, one of its keys)
 * `set --file ./pwd.txt` — read from a file instead of stdin
 * `set --force` — overwrite an existing path
 * `ls --long` — version, key id and note
 * `rm --if-exists` — exit `0` when the path is already gone
 * `audit --denied` / `--actor name` / `-f` — filter, or follow
+
+**Optional-field secrets.** A path stores one value, but that value can be a
+small JSON object of named pieces, so one secret can carry a certificate
+bundle or a user credential without several paths:
+
+```sh
+# cert, key and ca all stored under one path — any subset, each optional
+keyring set /services/tls/server \
+  --field cert=./fullchain.pem \
+  --field key=./privkey.pem \
+  --field ca=./ca.pem
+
+keyring get /services/tls/server --raw         # the whole JSON bundle
+keyring get /services/tls/server --field cert  # one piece, no siblings
+
+# user credentials, same bundle shape with dedicated flags:
+keyring set /services/app/db-admin \
+  --username dbadmin \
+  --password 'correct-horse-battery-staple'
+keyring get /services/app/db-admin --field username
+```
+
+`set --field` and `--username`/`--password` are mutually exclusive with
+`--value`/`--file`/stdin — exactly one source per secret.
 
 ### Environment
 

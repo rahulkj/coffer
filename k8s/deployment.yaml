@@ -171,7 +171,7 @@ spec:
   # disk, so replicas scale freely and a rollout can surge. Two, so a node
   # drain with the PodDisruptionBudget below in force still leaves one
   # serving — and so a rolling update never has a moment with zero endpoints.
-  replicas: 2
+  replicas: $REPLICAS
   selector:
     matchLabels:
       app: $SITE_NAME

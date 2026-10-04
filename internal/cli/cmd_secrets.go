@@ -57,11 +57,15 @@ func cmdSet(fs *flag.FlagSet, args []string) error {
 		note  = fs.String("note", "", "free-text note stored alongside the value")
 		yes   = fs.Bool("force", false, "overwrite without confirmation when the path exists")
 	)
+	fields := newMultiFlag()
+	fs.Var(fields, "field", "name=PATH, repeatable: store several PEM values as ONE JSON-object secret, e.g. --field cert=./cert.pem --field key=./key.pem --field ca=./ca.pem")
+	username := fs.String("username", "", "part of stored credentials, paired with --password")
+	password := fs.String("password", "", "part of stored credentials, paired with --username")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return usagef("usage: keyring set <path> [--value V | --file F | stdin]")
+		return usagef("usage: keyring set <path> [--value V | --file F | --field name=path... | --username U --password P | stdin]")
 	}
 	path, err := normalizeArgPath(fs.Arg(0))
 	if err != nil {
@@ -78,11 +82,34 @@ func cmdSet(fs *flag.FlagSet, args []string) error {
 	if *file != "" {
 		sources++
 	}
+	if fields.set {
+		sources++
+	}
+	if *username != "" || *password != "" {
+		sources++
+	}
 	if sources > 1 {
-		return usagef("--value and --file are mutually exclusive — pick one, or pipe the value on stdin")
+		return usagef("--value, --file, --field and --username/--password are mutually exclusive — pick one")
+	}
+	if (*username == "") != (*password == "") {
+		return usagef("--username and --password must be given together — for one of them alone, use --field name=...")
 	}
 
-	secret, source, err := readValue(*value, *file)
+	var secret, source string
+	switch {
+	case fields.set:
+		secret, err = bundleFields(fields.specs)
+		source = "--field"
+	case *username != "" || *password != "":
+		blob, mErr := json.Marshal(map[string]string{"username": *username, "password": *password})
+		if mErr != nil {
+			return mErr
+		}
+		secret = string(blob)
+		source = "--username --password"
+	default:
+		secret, source, err = readValue(*value, *file)
+	}
 	if err != nil {
 		return err
 	}
@@ -179,6 +206,58 @@ func readValue(value, file string) (string, string, error) {
 	return trimTrailingNewline(string(raw)), "stdin", nil
 }
 
+// bundleFields reads N files and returns them as one JSON object — a single
+// secret at one path carrying several optional PEM payloads. The encoding is
+// JSON so `get --field <name>` can hand each piece back; nothing of the
+// bundle crosses the audit log, and the whole object counts as one value for
+// the one path's version, note and grant.
+//
+// The server stores the result opaquely — any JSON bytes are valid input —
+// so this stays a CLI convention rather than a schema change.
+func bundleFields(specs []string) (string, error) {
+	if len(specs) == 0 {
+		return "", errors.New("--field given but no name=path pairs")
+	}
+	obj := map[string]string{}
+	for _, spec := range specs {
+		name, path, ok := strings.Cut(spec, "=")
+		if !ok || name == "" || path == "" {
+			return "", usagef("--field entries look like name=path — got %q", spec)
+		}
+		if !validBundleKey(name) {
+			return "", usagef("--field name %q may only contain letters, digits, _ . -", name)
+		}
+		if _, dup := obj[name]; dup {
+			return "", usagef("--field %q is given twice — the second value would be lost", name)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return "", fmt.Errorf("read %s: %w", path, err)
+		}
+		obj[name] = trimTrailingNewline(string(raw))
+	}
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return "", fmt.Errorf("encode bundle: %w", err)
+	}
+	return string(out), nil
+}
+
+// validBundleKey is the conservative shape accepted as a bundle field name.
+// Anything else would round-trip badly through the sandwiches of shells a
+// PEM file usually travels.
+func validBundleKey(name string) bool {
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '_' || r == '.' || r == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // trimTrailingNewline removes the single trailing newline that a shell
 // redirect or `echo` adds.
 //
@@ -241,12 +320,29 @@ func cmdGet(fs *flag.FlagSet, args []string) error {
 			return fmt.Errorf("decode response: %w", err)
 		}
 		v, ok := m[*field]
+		if ok {
+			out.Raw(fmt.Sprintf("%v", v))
+			break
+		}
+		// Fall through into the stored value. `keyring set p --field
+		// cert=cert.pem` stores the value as a JSON object so one path
+		// can carry several optional payloads (cert, key, ca).
+		var bundle map[string]any
+		if err := json.Unmarshal([]byte(doc.Value), &bundle); err != nil {
+			return usagef("no field %q — not a top-level metadata field, and the stored value is not a JSON object with named fields", *field)
+		}
+		v, ok = bundle[*field]
 		if !ok {
 			// Naming the fields that DO exist turns a typo into a
-			// one-line fix instead of a trip to the docs.
-			names := make([]string, 0, len(m))
+			// one-line fix instead of a trip to the docs. The list
+			// includes the bundle's own keys plus the metadata keys
+			// that always exist.
+			names := make([]string, 0, len(m)+len(bundle))
 			for k := range m {
 				names = append(names, k)
+			}
+			for k := range bundle {
+				names = append(names, k+" (in value)")
 			}
 			sortStrings(names)
 			return usagef("no field %q — available: %s", *field, strings.Join(names, ", "))

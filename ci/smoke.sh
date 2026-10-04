@@ -348,6 +348,47 @@ assert_exit "rm --if-exists on a missing path exits 0" 0 \
   "$K" rm services/api/db/password --force --if-exists
 
 # ---------------------------------------------------------------------------
+# Bundles (optional-field secrets: cert, private key, CA under one path)
+# ---------------------------------------------------------------------------
+echo "• bundles"
+printf '%s\n' '-----BEGIN CERTIFICATE-----' 'QUJD' '-----END CERTIFICATE-----' > "$SCRATCH/cert.pem"
+printf '%s\n' '-----BEGIN PRIVATE KEY-----' 'REVG' '-----END PRIVATE KEY-----' > "$SCRATCH/key.pem"
+# Optional: only cert and key are stored — ca is simply absent.
+"$K" set services/tls/server \
+  --field cert="$SCRATCH/cert.pem" \
+  --field key="$SCRATCH/key.pem" >/dev/null 2>&1 \
+  || bad "set with --field failed"
+ok "set stored cert+key as one secret"
+
+BUNDLE="$("$K" get services/tls/server --raw 2>/dev/null || true)"
+assert_contains "the stored value is one JSON object" "$BUNDLE" '"cert"'
+assert_not_contains "ca was optional and is absent" "$BUNDLE" '"ca"'
+
+CERT="$("$K" get services/tls/server --field cert 2>/dev/null || true)"
+assert_contains "get --field cert returns the PEM" "$CERT" "BEGIN CERTIFICATE"
+assert_not_contains "reading cert must not leak the private key" "$CERT" "PRIVATE KEY"
+
+KEY="$("$K" get services/tls/server --field key 2>/dev/null || true)"
+assert_contains "get --field key returns the private key PEM" "$KEY" "PRIVATE KEY"
+assert_not_contains "reading key must not leak the cert" "$KEY" "CERTIFICATE"
+
+# The optional-bundle path is still ONE value for ONE path, so deleting it
+# removes the volume, not parts of it.
+"$K" rm services/tls/server --force >/dev/null 2>&1 || bad "bundle rm failed"
+ok "bundle rm removes the whole secret"
+
+# Credentials ride the same bundle shape: --username/--password pairs.
+"$K" set services/app/db --username dbadmin --password 'correct-horse-battery-staple' \
+  >/dev/null 2>&1 || bad "set with --username/--password failed"
+ok "set stored username+password"
+USER_OUT="$("$K" get services/app/db --field username 2>/dev/null || true)"
+assert_contains "username is stored" "$USER_OUT" "dbadmin"
+PASS_OUT="$("$K" get services/app/db --field password 2>/dev/null || true)"
+assert_contains "password is stored" "$PASS_OUT" "correct-horse-battery-staple"
+assert_not_contains "password read must not leak the username into the same field" \
+  "$PASS_OUT" "dbadmin"
+
+# ---------------------------------------------------------------------------
 # Path validation
 # ---------------------------------------------------------------------------
 echo "• path validation"

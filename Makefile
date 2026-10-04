@@ -40,7 +40,7 @@ BIN            ?= ./bin
 # binary that passes locally is the one that passes in CI — including the
 # ldflags, which is where a version mismatch would otherwise creep in.
 LDFLAGS = -s -w \
-  -X github.com/rahulkj/coffer/cmd/cofferd.version=$(VERSION) \
+  -X main.version=$(VERSION) \
   -X github.com/rahulkj/coffer/internal/cli.version=$(VERSION)
 
 .PHONY: help build bin dist test race vet fmt lint check clean \

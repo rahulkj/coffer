@@ -157,6 +157,110 @@ const adminPass = "correct-horse-battery-staple"
 // End-to-end
 // ---------------------------------------------------------------------------
 
+func TestBundleFieldsValidation(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "ok.pem")
+	if err := os.WriteFile(p, []byte("data\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Missing "=" separator.
+	if _, err := bundleFields([]string{"cert.pem"}); err == nil {
+		t.Error("bundleFields accepted an entry without name=path")
+	}
+	// Bad key characters.
+	if _, err := bundleFields([]string{"bad name=" + p}); err == nil {
+		t.Error("bundleFields accepted a key with a space")
+	}
+	// Duplicate name.
+	if _, err := bundleFields([]string{"cert=" + p, "cert=" + p}); err == nil {
+		t.Error("bundleFields accepted a duplicated key")
+	}
+	// Only the provided entries appear — the others are "optional".
+	got, err := bundleFields([]string{"cert=" + p})
+	if err != nil {
+		t.Fatalf("bundleFields: %v", err)
+	}
+	if !strings.Contains(got, `"cert"`) || strings.Contains(got, `"ca"`) {
+		t.Errorf("bundle JSON = %s, want only the provided key", got)
+	}
+}
+
+func TestCertBundleRoundTrip(t *testing.T) {
+	e := newEnv(t)
+	e.login("admin", adminPass)
+
+	dir := t.TempDir()
+	certPEM := "-----BEGIN CERTIFICATE-----\nMIIBfakecert\n-----END CERTIFICATE-----\n"
+	keyPEM := "-----BEGIN PRIVATE KEY-----\nZmFrZWtleQ==\n-----END PRIVATE KEY-----\n"
+	certP := filepath.Join(dir, "cert.pem")
+	keyP := filepath.Join(dir, "key.pem")
+	if err := os.WriteFile(certP, []byte(certPEM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyP, []byte(keyPEM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Optional entries: two of the three we were asked about.
+	e.mustRun("set", "services/tls/server", "--field", "cert="+certP, "--field", "key="+keyP)
+
+	// One secret, one path — the stored value is ONE JSON object.
+	stdout, _ := e.mustRun("get", "services/tls/server", "--raw")
+	if !strings.Contains(stdout, `"cert"`) || !strings.Contains(stdout, `"key"`) || strings.Contains(stdout, `"ca"`) {
+		t.Errorf("stored bundle = %s, want a JSON object with cert+key only", stdout)
+	}
+
+	// Each piece can be pulled out individually — and getting a piece does
+	// not leak its siblings.
+	stdout, _ = e.mustRun("get", "services/tls/server", "--field", "cert")
+	if !strings.HasPrefix(stdout, "-----BEGIN CERTIFICATE-----") {
+		t.Errorf("cert = %q, want the PEM", stdout)
+	}
+	if strings.Contains(stdout, "PRIVATE KEY") {
+		t.Error("cert read leaked the private key text")
+	}
+
+	stdout, _ = e.mustRun("get", "services/tls/server", "--field", "key")
+	if !strings.HasPrefix(stdout, "-----BEGIN PRIVATE KEY-----") {
+		t.Errorf("key = %q, want the private key PEM", stdout)
+	}
+
+	// A missing bundle key names the keys that DO exist (plus metadata).
+	_, _, stderr := e.run("get", "services/tls/server", "--field", "ca")
+	if !strings.Contains(stderr, `"ca"`) && !strings.Contains(stderr, "no field \"ca\"") {
+		t.Errorf("get --field ca stderr = %q, want a no-fiel d message naming available keys", stderr)
+	}
+	if !strings.Contains(stderr, "cert (in value)") {
+		t.Errorf("typo help should list cert (in value), got: %s", stderr)
+	}
+
+	// A metadata key still wins, per the old contract.
+	stdout, _ = e.mustRun("get", "services/tls/server", "--field", "version")
+	if stdout != "1\n" {
+		t.Errorf("--field version = %q, want 1", stdout)
+	}
+
+	// Sources are mutually exclusive.
+	if code, _, stderr := e.run("set", "services/tls/other", "--value", "x", "--field", "cert="+certP); code != 2 {
+		t.Errorf("--value with --field = exit %d (stderr %q), want 2", code, stderr)
+	}
+	if code, _, _ := e.run("set", "services/tls/other", "--username", "alice"); code != 2 {
+		t.Errorf("--username alone = exit %d, want 2 — must pair with --password, else use --field", code)
+	}
+
+	// Username and password travel together as one bundle, one path.
+	e.mustRun("set", "services/app/db-admin", "--username", "dbadmin", "--password", "correct-horse-battery-staple")
+	stdout, _ = e.mustRun("get", "services/app/db-admin", "--field", "username")
+	if strings.TrimSpace(stdout) != "dbadmin" {
+		t.Errorf("username = %q, want dbadmin", stdout)
+	}
+	stdout, _ = e.mustRun("get", "services/app/db-admin", "--field", "password")
+	if strings.TrimSpace(stdout) != "correct-horse-battery-staple" {
+		t.Errorf("password = %q, want the stored value", stdout)
+	}
+}
+
 func TestFullLifecycle(t *testing.T) {
 	e := newEnv(t)
 
