@@ -79,7 +79,12 @@ assert_exit() {
 }
 
 cleanup() {
-  [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
+  # Written as if/then, not `A && B || C`: if kill fails the process is
+  # already gone, which is fine — but a bare `|| true` there is exactly the
+  # SC2015 trap it reads as, and the if form costs one line.
+  if [ -n "$SERVER_PID" ]; then
+    kill "$SERVER_PID" 2>/dev/null || true
+  fi
   [ "$KEEP" = 1 ] && {
     echo ""
     echo "kept for inspection:"
