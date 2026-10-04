@@ -490,6 +490,10 @@ task matches:
 * **[`keyring`](.opencode/skills/keyring/SKILL.md)** — the CLI: command
   reference, exit-code contract, scripting patterns.
 
+For a template of the Coffer-and-keyring pattern in a real shell —
+`.envrc` holds pointers, secrets are fetched at source time — see
+[`examples/envrc-via-coffer/`](examples/envrc-via-coffer/README.md).
+
 ---
 
 ## License
