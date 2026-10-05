@@ -3,8 +3,9 @@
 # -----------------------------------------------------------------------
 # .envrc is where the REAL values live — the Harbor password, the deploy
 # token, the database URL. .envrc.example holds the placeholders and is
-# tracked. .envrc itself is git-ignored: it contains live credentials and
-# must never be committed. Copy .envrc.example to .envrc and fill in values.
+# tracked. .envrc itself is NOT tracked: it holds live credentials, and a
+# file that lives in git history is a file that has to be rotated out of it.
+# Prefer `keyring get` over literals (see examples/envrc-via-coffer/).
 .env
 .env.*
 !.envrc.example
