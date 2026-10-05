@@ -456,9 +456,25 @@ jobs:
             printf '%s\n' 'Install with Homebrew:'
             printf '%s\n' ''
             printf '%s\n' '```sh'
-            printf 'brew install --formula https://raw.githubusercontent.com/%s/%s/Formula/coffer.rb\n' \
+            # A URL, deliberately NOT with --formula, and deliberately not the
+            # whole answer. Homebrew 7 removed URL installs for formulae — it
+            # wants a tap — and `--formula` on top of that turns the URL into a
+            # formula NAME to be searched for in the taps, failing with "No
+            # available formula with the name" and a list of unrelated
+            # formulae that names neither the URL nor this repository. Neither
+            # is a property of this release, so it is stated here rather than
+            # implied by a command that quietly cannot work.
+            printf '%s\n' \
+              '# Homebrew 7 requires a tap; it no longer installs formulae from a URL.'
+            printf 'brew tap-new %s                    # creates homebrew-coffer\n' \
+              "$GITHUB_REPOSITORY"
+            printf 'curl -sL https://raw.githubusercontent.com/%s/%s/Formula/coffer.rb \\\n' \
               "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"
+            printf '%s\n' '  -o "$(brew --repository '"$GITHUB_REPOSITORY"')/Formula/coffer.rb"'
+            printf 'brew install %s\n' "$GITHUB_REPOSITORY"
             printf '%s\n' '```'
+            printf '%s\n' ''
+            printf '%s\n' 'While this repository is private, GitHub returns 404 for an unauthenticated download, so use `gh release download` as shown in the README instead.'
             printf '%s\n' ''
             printf '%s\n' 'Or download `keyring` from a row above and put it on your PATH.'
             printf '%s\n' ''

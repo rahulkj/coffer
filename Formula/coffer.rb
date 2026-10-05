@@ -1,20 +1,37 @@
 # Homebrew formula for Coffer.
 #
-#     brew install --formula https://raw.githubusercontent.com/rahulkj/coffer/main/Formula/coffer.rb
+#     brew install rahulkj/coffer
 #
-# Installing from a URL rather than a tap is a deliberate choice, not a
-# shortcut. A tap means a second repository to keep in step with this one, and
-# the failure mode of a stale tap is a formula that installs an old binary
-# with no error — which for a tool whose whole job is fetching credentials is
-# not a small thing. Pointing brew at the file in the tag you want removes
-# that whole class of problem:
+# # It must be a TAP, and on Homebrew 7 that is not optional
 #
-#     # a specific release
-#     brew install --formula https://raw.githubusercontent.com/rahulkj/coffer/v1.0.0/Formula/coffer.rb
+# Homebrew 7 removed URL and local-path installs for formulae:
 #
-# To make `brew install` work without a URL, create a tap that symlinks this
-# file — `brew tap-new rahulkj/coffer` in a repository named
-# `homebrew-coffer` — and then `brew install rahulkj/coffer`.
+#   brew install https://…/Formula/coffer.rb
+#     -> Error: Homebrew requires formulae to be in a tap, rejecting: …
+#   brew install --formula https://…/Formula/coffer.rb
+#     -> Warning: No available formula with the name "coffer".
+#        Did you mean colfer, coder or cifer?
+#
+# The second message is the one that wastes an afternoon: it names neither the
+# URL nor this repository, and it is the `--formula` flag that turns a URL
+# into a formula NAME to be searched for in the taps. Homebrew 4 and earlier
+# accepted a bare URL.
+#
+# So, to use this file:
+#
+#   brew tap-new rahulkj/coffer        # creates homebrew-coffer
+#   cp Formula/coffer.rb "$(brew --repository rahulkj/coffer)/Formula/"
+#   brew install rahulkj/coffer
+#
+# # Why this repository is not itself the tap
+#
+# Homebrew only looks for formulae in a repository named `homebrew-<name>`, so
+# serving this file from `rahulkj/coffer` means mirroring or renaming. A tap is
+# also a second repository to keep in step with this one, and the failure mode
+# of a stale tap is a formula that installs an old binary with no error — for a
+# tool whose whole job is fetching credentials, not a small thing. Pinning
+# `version` and the four sha256 values here is what makes a stale tap visible:
+# `brew upgrade` says what it is moving from and to.
 #
 # The sha256 values below are the published release artifacts. They are
 # reproducible: `make dist VERSION=v1.0.0` on any machine produces the same
@@ -24,14 +41,24 @@
 # which is Homebrew refusing to install something unexpected, and the correct
 # outcome.
 #
-# NOTE: while this repository is private, `brew install` cannot fetch these
-# URLs — GitHub returns 404 for an unauthenticated download, and Homebrew
-# follows it. Verify a private release with:
+# Two things must both be true for `brew install` to work, and they are
+# independent:
 #
-#     gh release download v1.0.0 --pattern SHA256SUMS
+#   1. The formulae must be served from a TAP (Homebrew 7 requirement — see
+#      the top of this file).
+#   2. This repository must be PUBLIC. While it is private, GitHub returns 404
+#      for an unauthenticated request to the formula AND to these tarballs,
+#      and Homebrew does not authenticate. The 404 body is the nine-byte string
+#      "Not Found", which reads like a corrupt download rather than a
+#      permission problem.
+#
+# Until the repository is public, install by hand:
+#
+#     gh release download v1.0.0 \
+#       --pattern coffer_1.0.0_darwin_arm64.tar.gz --pattern SHA256SUMS
 #     shasum -a 256 -c SHA256SUMS --ignore-missing
-#
-# Everything here works unchanged once the repository is public.
+#     tar xzf coffer_1.0.0_darwin_arm64.tar.gz
+#     sudo install -m 0755 coffer_1.0.0_darwin_arm64/keyring /usr/local/bin/
 class Coffer < Formula
   desc "Encrypted secrets store: cofferd server, keyring CLI"
   homepage "https://github.com/rahulkj/coffer"

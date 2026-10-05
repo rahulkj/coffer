@@ -54,17 +54,56 @@ audit — it does completely.
 
 ### Homebrew
 
-```sh
-# macOS and Linux, from the formula in this repository
-brew install --formula https://raw.githubusercontent.com/rahulkj/coffer/main/Formula/coffer.rb
+> **Homebrew 7 requires a tap — it no longer installs formulae from a URL.**
+> This is a Homebrew change, not a mistake in the command. On Homebrew 7.0.7
+> both of these fail:
+>
+> ```sh
+> brew install --formula https://…/Formula/coffer.rb   # treats the URL as a NAME
+> # Warning: No available formula with the name "coffer". Did you mean colfer, coder or cifer?
+>
+> brew install https://…/Formula/coffer.rb             # treated as a tap to create
+> # Error: Homebrew requires formulae to be in a tap, rejecting: …
+> ```
+>
+> The first message is the confusing one: it names neither the URL nor this
+> repository. Note also that it is `--formula` that turns a URL into a *name*,
+> so the flag is wrong on top of the tap requirement.
 
-# a specific release rather than main
-brew install --formula https://raw.githubusercontent.com/rahulkj/coffer/v1.0.0/Formula/coffer.rb
+[`Formula/coffer.rb`](Formula/coffer.rb) is a complete, `brew style`-clean
+formula. To install it, put it in a tap and install from there:
+
+```sh
+# once
+brew tap-new rahulkj/coffer     # creates a repository named homebrew-coffer
+cp Formula/coffer.rb "$(brew --repository rahulkj/coffer)/Formula/"
+brew install rahulkj/coffer     # the tap name — not a URL
+
+# to keep it in step with a release, replace the file
+curl -sL https://raw.githubusercontent.com/rahulkj/coffer/v1.0.0/Formula/coffer.rb \
+  -o "$(brew --repository rahulkj/coffer)/Formula/coffer.rb"
+```
+
+`brew tap-new` pushes a public repository named `homebrew-coffer` under your
+account. To have this repository *be* the tap instead, rename or mirror it —
+Homebrew only looks for formulas in a repository called `homebrew-<something>`.
+
+**Homebrew 4 and earlier** (before the tap requirement) did accept a URL:
+
+```sh
+brew install https://raw.githubusercontent.com/rahulkj/coffer/v1.0.0/Formula/coffer.rb
 ```
 
 This installs both binaries: **`keyring`**, the CLI, and **`cofferd`**, the
 server. If you only want the CLI, ignore `cofferd` — `brew` puts both on your
 `PATH` and nothing else changes.
+
+> **A private repository is a second, independent blocker.** GitHub returns
+> `404` for an unauthenticated request to a private repo — for the formula and
+> for the tarballs alike — and the body is the nine-byte string `Not Found`.
+> Homebrew does not authenticate, so even a correct tap would fail to fetch.
+> **Making this repository public is what makes any of the above work**, and
+> until then [Direct download](#direct-download) is the install that does.
 
 Pointing `brew` at a URL rather than using a tap is deliberate. A tap is a
 second repository that has to be kept in step with this one, and the failure
@@ -110,17 +149,22 @@ Every release publishes four tarballs — `darwin_arm64`, `darwin_amd64`,
 `linux_arm64`, `linux_amd64` — each containing `keyring` and `cofferd`, plus a
 `SHA256SUMS` file and release notes listing every digest inline.
 
-> **This repository is private.** GitHub returns `404` for an
-> unauthenticated download of a private release, so `brew install` and a plain
-> `curl` will not work yet — use `gh` to fetch:
+> **This repository is private, so `curl` cannot fetch these either.**
+> GitHub returns `404` for an unauthenticated request to a private
+> repository — and the body is the nine-byte string `Not Found`, which is easy
+> to mistake for a corrupt download. Use `gh`, which authenticates:
 >
 > ```sh
-> gh release download v1.0.0 --pattern 'coffer_1.0.0_darwin_arm64.tar.gz' --pattern SHA256SUMS
-> shasum -a 256 -c SHA256SUMS --ignore-missing
+> gh release download v1.0.0 \
+>   --pattern coffer_1.0.0_darwin_arm64.tar.gz --pattern SHA256SUMS
+> shasum -a 256 -c SHA256SUMS --ignore-missing     # prints: OK
 > tar xzf coffer_1.0.0_darwin_arm64.tar.gz
+> sudo install -m 0755 coffer_1.0.0_darwin_arm64/keyring /usr/local/bin/
+> sudo install -m 0755 coffer_1.0.0_darwin_arm64/cofferd  /usr/local/bin/
 > ```
 >
-> Every command on this page works unchanged once the repository is public.
+> Every other command on this page works unchanged once the repository is
+> public.
 
 ```sh
 VERSION=v1.0.0

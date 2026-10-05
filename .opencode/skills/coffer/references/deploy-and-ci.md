@@ -51,6 +51,29 @@ the header without executing. The `file` patterns are `grep -E` alternations
 literal pattern passes on one host and fails in CI about an architecture
 nobody changed.
 
+## Homebrew is not a download URL
+
+`brew install <url>` for a formula **no longer works** — Homebrew 7 requires
+a tap and rejects both a URL and a local `.rb` path with "Homebrew requires
+formulae to be in a tap". Only Homebrew 4 and earlier accepted it.
+
+`brew install --formula <url>` fails differently and much more confusingly: the
+flag makes brew treat the argument as a formula **name**, so it searches the
+taps and reports `No available formula with the name "coffer". Did you mean
+colfer, coder or cifer?` — naming neither the URL nor the repository. That
+message is the one that costs an afternoon.
+
+So `Formula/coffer.rb` is published as a formula to be **copied into a tap**,
+and the release notes spell out `brew tap-new` + `curl` + `brew install
+rahulkj/coffer` rather than a one-liner that cannot work.
+
+A **private repository is a second, independent blocker**, and neither one
+cures the other. GitHub returns `404` for an unauthenticated request to a
+private repo — for the formula *and* for the release tarballs — and the body is
+the nine-byte string `Not Found`. Homebrew does not authenticate. So while
+this repo is private the only working install is `gh release download`
+followed by `shasum -c` and `install`, and that is what the README leads with.
+
 `mkdir -p dist` runs **before** the `go run … | tee dist/digests.txt`
 pipeline: `tee` opens its output file as the pipeline starts, which is before
 `go run` has finished compiling and created the directory.
