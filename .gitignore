@@ -68,3 +68,22 @@ rendered*.yaml
 # untracked binaries in git status.
 image-export/
 *.rendered.yaml
+
+# A stray build of a binary at the repository root, and the scratch
+# directory `go run ./ci/release` uses when it stages a tarball. Both are
+# build output, and a committed binary at the top level is one nobody
+# remembers is there.
+/cofferd
+/keyring
+/dist_bak/
+
+# An export from `keyring export` is every credential in the prefix, in
+# plaintext, and the filename nobody picks deliberately is the one that ends
+# up in a commit. Ignored by extension; the mode 0600 it is written with is
+# the real protection.
+*.export.json
+*.export.yaml
+secrets.json
+secrets.yaml
+backup.json
+backup.yaml

@@ -75,6 +75,7 @@ help:
 	@echo "  make dev-up                       Start local Postgres (docker compose)"
 	@echo "  make dev-down                     Stop local Postgres"
 	@echo "  make smoke                        End-to-end check against a running server"
+	@echo "  make dist          [VERSION=vX]  Build the release tarballs + SHA256SUMS"
 	@echo ""
 	@echo "Override any of: SITE_NAME NAMESPACE IMAGE PLATFORM DOMAIN_NAME DB_DRIVER OUT VERSION"
 
@@ -94,21 +95,16 @@ install: bin
 	@install -m 0755 $(BIN)/keyring $(DESTDIR)$(PREFIX)/keyring
 	@echo "installed $(DESTDIR)$(PREFIX)/keyring ($(VERSION))"
 
-# dist is `build` plus the cross-compiled tarballs the release would ship.
-# Not a separate idea — the same two commands for two GOOS/GOARCH pairs, so
-# that a local artifact and a released one are byte-comparable.
+# dist builds the release tarballs and the SHA256SUMS file. It is the same
+# program the release workflow runs (`go run ./ci/release`), deliberately, so
+# that a tarball built here and one built by CI are the same bytes — which is
+# what makes the sha256 in Formula/coffer.rb a fact rather than a hope. A
+# `tar` invocation here would embed mtimes and ownership and break that.
+#
+# Override VERSION to stamp a release:
+#   make dist VERSION=v1.2.3
 dist:
-	@mkdir -p dist
-	@for target in "linux amd64" "linux arm64" "darwin arm64"; do \
-	  set -- $$target; \
-	  out=dist/coffer-$$1-$$2; \
-	  mkdir -p $$out; \
-	  CGO_ENABLED=0 GOOS=$$1 GOARCH=$$2 go build -trimpath -ldflags "$(LDFLAGS)" -o $$out/cofferd ./cmd/cofferd; \
-	  CGO_ENABLED=0 GOOS=$$1 GOARCH=$$2 go build -trimpath -ldflags "$(LDFLAGS)" -o $$out/keyring ./cmd/keyring; \
-	  tar -czf $$out.tar.gz -C dist coffer-$$1-$$2; \
-	  rm -rf $$out; \
-	  echo "dist/coffer-$$1-$$2.tar.gz"; \
-	done
+	go run ./ci/release -version $(VERSION) -out dist
 
 # --- Quality -----------------------------------------------------------------
 test:

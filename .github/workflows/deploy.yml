@@ -3,6 +3,11 @@ name: Build & Deploy
 on:
   push:
     branches: ["*"]
+    # A `v*` tag is a release. Without the tags filter a push of a tag
+    # matches nothing at all — `branches` and `tags` are alternatives here,
+    # not a union — so tagging a version would build nothing and publish
+    # nothing, which looks exactly like a broken release pipeline.
+    tags: ["v*"]
   workflow_dispatch:
 
 # Two rapid pushes would race to push the manifests repo (second push fails on
@@ -279,6 +284,179 @@ jobs:
             exit 1
           fi
           kill $HC_PID 2>/dev/null || true
+
+  # ---------------------------------------------------------------------
+  # release — a pushed v* tag becomes a GitHub release with both binaries
+  # attached, for every platform `make dist` builds.
+  # ---------------------------------------------------------------------
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # After `build`, so a tag that fails its tests never publishes an
+    # artifact. Not after `image` or `deploy`: those are about this
+    # repository's own server, and making a release wait on a registry push
+    # and a second repository's commit means a Harbor hiccup silently
+    # withholds a CLI release that has nothing to do with either.
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+
+    permissions:
+      # Needed to create the release and upload assets. Scoped to this job
+      # rather than the workflow, so the other jobs — which push to a
+      # registry and to another repository — cannot create releases at all.
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # The same program `make dist` runs. That is not tidiness: a Homebrew
+      # formula carries a literal sha256 for the tarball it downloads, and
+      # that checksum is only meaningful if the artifact is reproducible
+      # across machines. This writes the tarballs with a fixed timestamp,
+      # fixed numeric ownership and a fixed member order, and builds with
+      # -trimpath -buildvcs=false so nothing about this runner leaks in.
+      - name: Build release artifacts
+        id: artifacts
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME}"
+          # mkdir first: tee opens its output file as the pipeline starts,
+          # which is before `go run` has finished compiling and created dist/.
+          # Without this the step fails on a fresh runner with "tee: dist/...:
+          # No such file or directory" — which reads like a missing
+          # artifact rather than a missing directory.
+          mkdir -p dist
+          # Printed to stdout one "digest  name" line per artifact. Captured
+          # so the release notes carry the checksums inline — someone
+          # verifying a download should not have to open an attachment to
+          # find the number it is supposed to match.
+          go run ./ci/release -version "$VERSION" -out dist | tee dist/digests.txt
+
+      # `tar -tzf` for what is inside, `file` for what each binary actually
+      # is, and one real execution for this runner's own platform.
+      #
+      # Executing only the native one is deliberate. `file` reads a binary's
+      # header without running it, which is the only way to check a foreign
+      # architecture from this runner — and running a foreign one would need
+      # binfmt, which the arm64 leg cannot be assumed to have. So: structure
+      # and architecture for all four, behaviour for one, and the sum is
+      # stronger than a manifest listing ever was.
+      - name: Verify the artifacts
+        run: |
+          set -euo pipefail
+          NATIVE="$(go env GOOS)/$(go env GOARCH)"
+
+          check() {
+            os="$1"; arch="$2"; pattern="$3"
+            tgz="$(ls dist/*_"$os"_"$arch".tar.gz)"
+            tmp="$(mktemp -d)"
+            tar -xzf "$tgz" -C "$tmp"
+
+            root="$(find "$tmp" -mindepth 1 -maxdepth 1 -type d)"
+            if [ -z "$root" ]; then
+              echo "::error::$os/$arch: the tarball has no single top-level directory"
+              tar -tzf "$tgz"
+              exit 1
+            fi
+            # Both binaries, or the release ships a server with no client.
+            for want in cofferd keyring; do
+              if [ ! -f "$root/$want" ]; then
+                echo "::error::$os/$arch: no $want in $(basename "$tgz")"
+                tar -tzf "$tgz"
+                exit 1
+              fi
+            done
+
+            bin="$root/keyring"
+            # -E with an alternation, because `file` does not spell the
+            # architecture the same way on every host: it says "x86_64" for a
+            # Mach-O binary and "x86-64" for an ELF one, and "arm64" for the
+            # former and "aarch64" for the latter. A literal pattern pinned
+            # to one spelling fails on the other, which is the kind of check
+            # that passes on a Mac and fails in CI with a message about an
+            # architecture nobody changed.
+            if ! file "$bin" | grep -qE "$pattern"; then
+              echo "::error::$os/$arch has the wrong architecture:"
+              file "$bin"
+              exit 1
+            fi
+
+            if [ "$os/$arch" = "$NATIVE" ]; then
+              out="$("$bin" --version)"
+              echo "  $os/$arch reports $out"
+              # The version stamped into the binary must be the tag. A
+              # release whose binaries say "dev" is untraceable in a bug
+              # report, and that is the exact failure the ldflag step in
+              # `build` exists to catch — here it is checked in the artifact
+              # that actually ships rather than in the one that was built.
+              if [ "$out" != "$GITHUB_REF_NAME" ]; then
+                echo "::error::$os/$arch binary reports $out, want $GITHUB_REF_NAME"
+                exit 1
+              fi
+            else
+              echo "  $os/$arch: $(file -b "$bin" | cut -c1-60)"
+            fi
+            rm -rf "$tmp"
+          }
+
+          check darwin arm64 "arm64"
+          check darwin amd64 "x86[-_]64"
+          check linux  arm64 "aarch64"
+          check linux  amd64 "x86[-_]64"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # --generate-notes, so the release body is written from the
+          # commits. The artifact table is prepended because that is the part
+          # somebody actually needs at the top: which file to download and
+          # what it should hash to.
+          {
+            echo "## Downloads"
+            echo
+            echo "| Platform | Artifact | sha256 |"
+            echo "|---|---|---|"
+            while read -r digest name; do
+              file "$name"
+              case "$name" in
+                *darwin_arm64*)  label="macOS (Apple silicon)" ;;
+                *darwin_amd64*)  label="macOS (Intel)" ;;
+                *linux_arm64*)   label="Linux (arm64)" ;;
+                *linux_amd64*)   label="Linux (x86-64)" ;;
+                *)               label="$name" ;;
+              esac
+              echo "| $label | [\`$name\`]($releases/$GITHUB_REF_NAME/$name) | \`$digest\` |"
+            done < dist/digests.txt
+            echo
+            echo "Verify after downloading:"
+            echo
+            echo '```sh'
+            echo "sha256sum -c SHA256SUMS   # or: shasum -a 256 -c SHA256SUMS"
+            echo "```"
+            echo
+            echo "Install with Homebrew:"
+            echo
+            echo '```sh'
+            echo "brew install --formula https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_REF_NAME/Formula/coffer.rb"
+            echo "```"
+            echo
+            echo "Or download \`keyring\` from a row above and put it on your PATH."
+            echo
+            echo "---"
+            echo
+          } > "$RUNNER_TEMP/release-notes.md"
+          gh release create "$GITHUB_REF_NAME" \
+            --title "coffer $GITHUB_REF_NAME" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            dist/*.tar.gz dist/SHA256SUMS
 
   # ---------------------------------------------------------------------
   # deploy — render, validate, commit. Everything after the image is up
