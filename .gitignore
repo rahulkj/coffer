@@ -3,12 +3,12 @@
 # -----------------------------------------------------------------------
 # .envrc is where the REAL values live — the Harbor password, the deploy
 # token, the database URL. .envrc.example holds the placeholders and is
-# tracked. The file it is copied to is ALLOWED in here: this repo is private
-# and tracking .envrc is how secrets stay consistent between "tweaks". The
-# risk is accepted knowingly — see ci/README.md.
+# tracked. .envrc itself is git-ignored: it contains live credentials and
+# must never be committed. Copy .envrc.example to .envrc and fill in values.
 .env
 .env.*
 !.envrc.example
+.envrc
 
 # Per-machine Harbor config. Written by `make harbor-login` (docker login
 # with a config dir instead of the user's ~/.docker), and it holds a
