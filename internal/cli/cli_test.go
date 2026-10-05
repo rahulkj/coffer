@@ -250,12 +250,12 @@ func TestCertBundleRoundTrip(t *testing.T) {
 	}
 
 	// Username and password travel together as one bundle, one path.
-	e.mustRun("set", "services/app/db-admin", "--username", "dbadmin", "--password", "correct-horse-battery-staple")
-	stdout, _ = e.mustRun("get", "services/app/db-admin", "--field", "username")
+	e.mustRun("set", "services/app/db_admin", "--username", "dbadmin", "--password", "correct-horse-battery-staple")
+	stdout, _ = e.mustRun("get", "services/app/db_admin", "--field", "username")
 	if strings.TrimSpace(stdout) != "dbadmin" {
 		t.Errorf("username = %q, want dbadmin", stdout)
 	}
-	stdout, _ = e.mustRun("get", "services/app/db-admin", "--field", "password")
+	stdout, _ = e.mustRun("get", "services/app/db_admin", "--field", "password")
 	if strings.TrimSpace(stdout) != "correct-horse-battery-staple" {
 		t.Errorf("password = %q, want the stored value", stdout)
 	}
@@ -568,9 +568,9 @@ func TestNormalizePrefixAcceptsRoot(t *testing.T) {
 	cases := map[string]string{
 		"":         "/",
 		"/":        "/",
-		"team-a":   "/team-a",
-		"/team-a":  "/team-a",
-		"/team-a/": "/team-a", // trailing slash matches the server's rule
+		"team_a":   "/team_a",
+		"/team_a":  "/team_a",
+		"/team_a/": "/team_a", // trailing slash matches the server's rule
 		"//":       "",        // rejected
 	}
 	for in, want := range cases {
@@ -595,7 +595,7 @@ func TestNormalizeArgPath(t *testing.T) {
 	good := map[string]string{
 		"services/api/db": "/services/api/db",
 		"/services/api":   "/services/api",
-		"a.b-c_d":         "/a.b-c_d",
+		"a.b_c_d":         "/a.b_c_d",
 	}
 	for in, want := range good {
 		got, err := normalizeArgPath(in)
@@ -630,7 +630,7 @@ func TestEscapePath(t *testing.T) {
 	cases := map[string]string{
 		"/a/b":        "a/b",
 		"/a b/c":      "a%20b/c",
-		"/a+b":        "a+b", // PathEscape leaves + alone
+		"/a.b_c/d":    "a.b_c/d", // the whole alphabet is unreserved
 		"/a?b#c":      "a%3Fb%23c",
 		"/api/v1/x.y": "api/v1/x.y",
 	}
@@ -658,28 +658,28 @@ func TestEscapePath(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestParseGrants(t *testing.T) {
-	got, err := parseGrants([]string{"/team-a:read", "/team-b:read,write", "team-c:w"})
+	got, err := parseGrants([]string{"/team_a:read", "/team_b:read,write", "team_c:w"})
 	if err != nil {
 		t.Fatalf("parseGrants: %v", err)
 	}
 	if len(got) != 3 {
 		t.Fatalf("got %d grants, want 3", len(got))
 	}
-	if got[0]["prefix"] != "/team-a" || got[0]["can_read"] != true || got[0]["can_write"] != false {
-		t.Errorf("grant 0 = %v, want read-only /team-a", got[0])
+	if got[0]["prefix"] != "/team_a" || got[0]["can_read"] != true || got[0]["can_write"] != false {
+		t.Errorf("grant 0 = %v, want read-only /team_a", got[0])
 	}
 	// write implies read — the server treats a write grant as implying
 	// read, so storing only `can_write` would make `keyring whoami`
 	// disagree with what the account can actually do.
-	if got[2]["prefix"] != "/team-c" || got[2]["can_read"] != true || got[2]["can_write"] != true {
+	if got[2]["prefix"] != "/team_c" || got[2]["can_read"] != true || got[2]["can_write"] != true {
 		t.Errorf("grant 2 = %v, want write to imply read", got[2])
 	}
 
 	bad := []string{
-		"/team-a",          // no mode
+		"/team_a",          // no mode
 		":read",            // no prefix
-		"/team-a:nonsense", // unknown mode
-		"/team-a:",         // grants nothing
+		"/team_a:nonsense", // unknown mode
+		"/team_a:",         // grants nothing
 	}
 	for _, spec := range bad {
 		if g, err := parseGrants([]string{spec}); err == nil {

@@ -77,6 +77,18 @@ func New(cfg Config, st *store.Store, ring *crypto.Ring, log *slog.Logger) *Serv
 	s.mux.Handle("PUT /api/v1/secrets/{path...}", s.auth(s.handlePutSecret))
 	s.mux.Handle("DELETE /api/v1/secrets/{path...}", s.auth(s.handleDeleteSecret))
 
+	// The server mints values too, with the target path in the body.
+	//
+	// Registered as its own verb on the collection rather than as
+	// `POST /api/v1/secrets/{path...}/generate` on purpose: that pattern is
+	// more specific than the wildcard it shares a prefix with, so it would win
+	// route precedence and answer for any path ending in `/generate` —
+	// making such a secret readable by nobody and writable by nobody. This
+	// spelling leaves every path reachable by every verb, and the one path
+	// that overlaps, GET/PUT/DELETE /api/v1/secrets/generate, is exactly the
+	// secret at /generate, which is what it already meant.
+	s.mux.Handle("POST /api/v1/secrets/generate", s.auth(s.handleGenerateSecret))
+
 	s.mux.Handle("GET /api/v1/users", s.auth(s.handleListUsers))
 	s.mux.Handle("POST /api/v1/users", s.auth(s.handleCreateUser))
 	s.mux.Handle("GET /api/v1/users/{name}", s.auth(s.handleGetUser))

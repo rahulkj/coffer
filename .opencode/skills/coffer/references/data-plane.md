@@ -58,15 +58,91 @@ it at the schema level (a portable view, or picking an expression both
 engines accept), not a flagged driver branch — one dialect is always the
 driver drifting.
 
+## The segment alphabet
+
+Letters, ASCII digits, `.` and `_`. Nothing else — `-`, `@`, `+` and `:` were
+all removed.
+
+It was narrowed on purpose, and the reasons are worth keeping because they
+are not obvious from the result:
+
+- **`:` was the worst of them.** A grant is `<prefix>:<modes>`, so a colon
+  inside a prefix made `/a:b:read` parse as the prefix `/a` with the nonsense
+  mode `b:read`. The grant syntax was ambiguous by construction and the
+  alphabet is what resolved it.
+- **`-`, `@`, `+`** mean something different in a different context every time:
+  a flag, an `@` in a TOML table header, a `+` some tools decode to a space in
+  a query string. A segment is an unquoted token in a shell, a YAML key and a
+  URL path component, and the shortest alphabet all three agree on is the one
+  to require.
+- **`.` survives** because a secret whose name ends in an extension is real —
+  `/services/tls/tls.crt` — and refusing the dot would push those to
+  `tlscrt`, which is less readable and no safer. **`_`** survives as the one
+  character allowed to join words inside a segment.
+
+A consequence worth knowing: all four are unreserved in RFC 3986, so the
+client's `escapePath` is now the **identity** on a valid path. It still
+encodes, because "correctly encodes an untrusted string" should not be a
+property that holds only while the alphabet happens to cooperate.
+
+The client enforces the same alphabet, importing `paths.AllowedByte` rather
+than restating it. Duplicating a validator is the documented convention
+elsewhere in this repo, and it is right when the danger is the client drifting
+*looser* — but here the expensive direction is the client accepting a path the
+server refuses, which costs a round trip and an error about a character the
+user was just told was fine.
+
+## Minting values server-side
+
+`POST /api/v1/secrets/generate` takes the **path in the body**, not the URL.
+
+The REST-shaped alternative — `POST /api/v1/secrets/{path...}/generate` — is
+more specific than the wildcard it shares a prefix with, so it wins route
+precedence and answers for any path ending in `/generate`. That makes such a
+secret unreachable by GET, PUT and DELETE. Keeping the verb off the path leaves
+every path reachable by every verb.
+
+Properties that are decisions, not accidents:
+
+- **The value is never in the request.** The endpoint exists so a token can be
+  minted without crossing the wire or being seen by the caller.
+- **`reveal` defaults to false.** And when it is true the handler writes a
+  second audit entry, `secret.read`, so "was this value ever disclosed" is
+  answerable. The generate entry alone cannot say it.
+- **An existing value is a 409**, not a silent rotation; the refusal names the
+  version and the last writer.
+- **`overwrite` on a missing path is also a 409.** A command that says
+  "replace" must never be the thing that created a credential.
+- **A note that is not re-sent is carried forward.** A generate replaces the
+  value; it is not a second PUT that can quietly drop the metadata describing
+  it. PUT clears the note, and that difference between the two verbs is
+  deliberate.
+- **`secret.generate` vs `secret.rotate`** are distinct audit actions. "Was
+  this credential replaced" and "was this credential created" are different
+  questions about the same path.
+
+**Passwords only.** No server-side certificate generation: a private key
+created next to the master key that opens every secret is a private key
+created in the worst available place.
+
+## There is no bulk endpoint
+
+Neither import nor export has one. Both are N ordinary requests, each
+authorized by the caller's grants on its own path and each audited as
+`secret.write` — so `keyring export` cannot become a way around grants, and a
+restore cannot be a privileged write mode in disguise. A bulk endpoint would be
+the same authority with a much larger blast radius, in exchange for round
+trips this store does not need.
+
 ## Authorizing a path between users
 
 Grants are noun × verb, and **the most specific prefix picks the answer**,
 whether it allows or denies:
 
 ```
-alice: /team-a:read     bob: /team-b:read,write
+alice: /team_a:read     bob: /team_b:read,write
 alice tries /bob/…  →  no covering prefix → denied, fix is a better grant
-alice tries /a/b/c  →  only /team-a:read matches → allowed if prefix matched
+alice tries /a/b/c  →  only /team_a:read matches → allowed if prefix matched
 ```
 
 -`authorize()` returns an explicit "most specific" answer and a sentence

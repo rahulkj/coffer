@@ -11,10 +11,9 @@ func TestValidateAcceptsNormalPaths(t *testing.T) {
 		"/password",
 		"/services/api/db/password",
 		"/a/b/c/d/e",
-		"/team-name/service_name/v1.2.3",
-		"/user@example.com/api-key",
-		"/certs/tls:primary",
-		"/a.b/c+d",
+		"/team_name/service_name/v1.2.3",
+		"/certs/tls_primary.pem",
+		"/a.b/c_d",
 		"/" + strings.Repeat("x", MaxSegmentLength),
 	}
 	for _, p := range good {
@@ -29,6 +28,42 @@ func TestValidateAcceptsNormalPaths(t *testing.T) {
 		if got != p {
 			t.Errorf("Validate(%q) = %q — must return the input unchanged", p, got)
 		}
+	}
+}
+
+// The alphabet is letters, digits, `.` and `_`. The characters this project
+// used to allow and no longer does are pinned here as rejections, because an
+// alphabet that only ever grows gets a relaxed by an edit that nobody meant
+// as a relaxation — and because each of these four had a concrete reason to go
+// (see allowed).
+func TestValidateRejectsRetiredCharacters(t *testing.T) {
+	retired := map[string]string{
+		"hyphen":        "/team-a",
+		"at sign":       "/user@example.com",
+		"plus":          "/a.b/c+d",
+		"colon":         "/certs/tls:primary",
+		"hyphen mid":    "/services/api/db-password",
+		"hyphen alone":  "/-",
+		"at alone":      "/@",
+		"plus alone":    "/+",
+		"colon at root": "/:read",
+	}
+	for name, p := range retired {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Validate(p); !errors.Is(err, ErrBadChar) {
+				t.Errorf("Validate(%q) = %v, want ErrBadChar — %q is not in the segment alphabet", p, err, p)
+			}
+		})
+	}
+}
+
+// The narrow alphabet exists partly to make the grant syntax unambiguous: a
+// grant is `<prefix>:<modes>`, so a colon inside a prefix would give
+// `/a:b:read` two readings. With `:` refused in a segment, exactly one parse
+// survives.
+func TestColonInASegmentCannotBeConfusedWithGrantSyntax(t *testing.T) {
+	if _, err := Validate("/a:b"); err == nil {
+		t.Error(`Validate("/a:b") was accepted — /a:b:read would then parse as two different grants`)
 	}
 }
 
@@ -151,20 +186,20 @@ func TestMatch(t *testing.T) {
 
 // A prefix grant must never match a sibling that merely shares characters.
 func TestMatchIsSegmentAware(t *testing.T) {
-	grant := "/team-a"
+	grant := "/team_a"
 	siblings := []string{
-		"/team-ab",
-		"/team-ab/c",
-		"/team-aX",
-		"/team-a-old",
+		"/team_ab",
+		"/team_ab/c",
+		"/team_aX",
+		"/team_a_old",
 	}
 	for _, s := range siblings {
 		if Match(s, grant) {
 			t.Errorf("Match(%q, %q) = true — a grant on %q must not reach a sibling", s, grant, grant)
 		}
 	}
-	if !Match("/team-a/service", grant) {
-		t.Error("Match(/team-a/service, /team-a) = false — a grant must reach its own subtree")
+	if !Match("/team_a/service", grant) {
+		t.Error("Match(/team_a/service, /team_a) = false — a grant must reach its own subtree")
 	}
 }
 

@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"os"
 	"strings"
+
+	"github.com/rahulkj/coffer/internal/paths"
 )
 
 // secretMeta is the listing shape: everything about a secret except its
@@ -39,7 +41,7 @@ type secretDoc struct {
 
 // cmdSet saves a secret at a path.
 //
-// The value comes from exactly one of three places, and the command refuses
+// The value comes from exactly one of four places, and the command refuses
 // more than one rather than choosing a precedence. Silently preferring --value
 // over a piped stdin would mean `cat pwd | keyring set p --value stale` writes
 // the stale value with no warning, and a secrets CLI that guesses which input
@@ -52,27 +54,33 @@ type secretDoc struct {
 // where the value is not sensitive enough to care.
 func cmdSet(fs *flag.FlagSet, args []string) error {
 	var (
-		value = fs.String("value", "", "the secret value (visible in `ps` and shell history — prefer stdin)")
-		file  = fs.String("file", "", "read the value from a file instead of stdin")
-		note  = fs.String("note", "", "free-text note stored alongside the value")
-		yes   = fs.Bool("force", false, "overwrite without confirmation when the path exists")
+		value    = fs.String("value", "", "the secret value (visible in `ps` and shell history — prefer stdin)")
+		file     = fs.String("file", "", "read the value from a file instead of stdin")
+		note     = fs.String("note", "", "free-text note stored alongside the value")
+		yes      = fs.Bool("force", false, "overwrite without confirmation when the path exists")
+		generate = fs.Bool("generate", false, "generate the value instead of reading one")
+		length   = fs.Int("length", 0, "characters to generate, with --generate (default 24, minimum 12, maximum 1024)")
+		alphabet = fs.String("alphabet", "", "character set for --generate: readable (default), alnum, hex, base64")
+		symbols  = fs.Bool("symbols", false, "add punctuation to the generated character set")
 	)
 	fs.StringVar(value, "v", "", "same as --value")
 	fs.StringVar(file, "i", "", "same as --file (input file)")
 	fs.StringVar(note, "n", "", "same as --note")
 	fs.BoolVar(yes, "y", false, "same as --force (skip the prompt)")
+	fs.IntVar(length, "L", 0, "same as --length")
 	fields := newMultiFlag()
 	fs.Var(fields, "field", "name=PATH, repeatable: store several PEM values as ONE JSON-object secret, e.g. --field cert=./cert.pem --field key=./key.pem --field ca=./ca.pem")
 	fs.Var(fields, "f", "same as --field")
 	username := fs.String("username", "", "part of stored credentials, paired with --password")
-	password := fs.String("password", "", "part of stored credentials, paired with --username")
+	password := fs.String("password", "", "the password: paired with --username, or alone for a credential with no username")
 	fs.StringVar(username, "u", "", "same as --username")
 	fs.StringVar(password, "p", "", "same as --password")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return usagef("usage: keyring set <path> [--value V | --file F | --field name=path... | --username U --password P | stdin]")
+		return usagef("usage: keyring set <path> [--value V | --file F | --field name=path... | " +
+			"--username U --password P | --password P | --generate | stdin]")
 	}
 	path, err := normalizeArgPath(fs.Arg(0))
 	if err != nil {
@@ -95,11 +103,36 @@ func cmdSet(fs *flag.FlagSet, args []string) error {
 	if *username != "" || *password != "" {
 		sources++
 	}
-	if sources > 1 {
-		return usagef("--value, --file, --field and --username/--password are mutually exclusive — pick one")
+	if *generate {
+		sources++
 	}
-	if (*username == "") != (*password == "") {
-		return usagef("--username and --password must be given together — for one of them alone, use --field name=...")
+	if sources > 1 {
+		return usagef("--value, --file, --field, --username/--password and --generate are mutually exclusive — pick one")
+	}
+	// --password on its own is not an incomplete credential: it is the whole
+	// shape of a secret that has no username. An API token, a webhook signing
+	// key, a shared secret for something that authenticates by possession
+	// alone — none of those has a username, and forcing each of them into
+	// `{"username": "", "password": "..."}` would mean every consumer has to
+	// unwrap a JSON object to reach the value, which is the sort of ceremony
+	// that gets a token pasted into a URL by hand instead.
+	//
+	// The reverse is still refused. A username with no password is not a
+	// credential, and storing it alone would be a secret whose only content is
+	// something the store already knows from the path.
+	if *username != "" && *password == "" {
+		return usagef("--username on its own is not a credential — give --password too, " +
+			"or store the username as part of a bundle with --field username=...")
+	}
+	// The shape flags only mean anything alongside --generate. Accepting
+	// `--length 64` on its own would silently do nothing, and a flag that
+	// quietly does nothing is worse than one that is refused.
+	if !*generate {
+		for name, given := range map[string]bool{"--length": *length != 0, "--alphabet": *alphabet != "", "--symbols": *symbols} {
+			if given {
+				return usagef("%s only applies with --generate", name)
+			}
+		}
 	}
 
 	var secret, source string
@@ -107,13 +140,22 @@ func cmdSet(fs *flag.FlagSet, args []string) error {
 	case fields.set:
 		secret, err = bundleFields(fields.specs)
 		source = "--field"
-	case *username != "" || *password != "":
+	case *username != "":
 		blob, mErr := json.Marshal(map[string]string{"username": *username, "password": *password})
 		if mErr != nil {
 			return mErr
 		}
 		secret = string(blob)
 		source = "--username --password"
+	case *password != "":
+		secret, source = *password, "--password"
+	case *generate:
+		opts, gErr := generationOptions(*length, *alphabet, *symbols)
+		if gErr != nil {
+			return gErr
+		}
+		secret, err = generateValueForSet(opts)
+		source = "--generate"
 	default:
 		secret, source, err = readValue(*value, *file)
 	}
@@ -170,7 +212,21 @@ func cmdSet(fs *flag.FlagSet, args []string) error {
 		return nil
 	}
 
-	out.Say("%s saved %s %s", green("✓"), bold(path), dim(fmt.Sprintf("version %d", saved.Version)))
+	// The generated value goes to stdout, on the same grounds `get` writes
+	// there: a secret is data, and stdout is the stream a caller can capture.
+	// Everything else — the note, the version, the warning about `ps` — goes
+	// to stderr, so `PASS=$(keyring set /tokens/api --generate)` captures the
+	// password and nothing else.
+	//
+	// This is the one case where `set` prints a value, and it is deliberate:
+	// a person who asked the tool to invent a credential is about to need it,
+	// and `set`-then-`get` is two round trips for the same information.
+	if *generate {
+		out.Raw(secret)
+		out.Say("%s saved %s %s", green("✓"), bold(path), dim(fmt.Sprintf("version %d", saved.Version)))
+	} else {
+		out.Say("%s saved %s %s", green("✓"), bold(path), dim(fmt.Sprintf("version %d", saved.Version)))
+	}
 	if out.JSON {
 		out.Emit(raw, nil)
 	}
@@ -338,6 +394,16 @@ func cmdGet(fs *flag.FlagSet, args []string) error {
 		// can carry several optional payloads (cert, key, ca).
 		var bundle map[string]any
 		if err := json.Unmarshal([]byte(doc.Value), &bundle); err != nil {
+			// Not a bundle. One case is still an answer rather than a
+			// failure: a secret whose whole value is a password is stored as
+			// a bare string, and asking for its `password` field should hand
+			// back that value. The alternative is a script that has to know
+			// which of the two shapes a given path was written in, and the
+			// answer to that is not knowable from the path.
+			if isBarePasswordField(*field, doc.Value) {
+				out.Raw(doc.Value)
+				break
+			}
 			return usagef("no field %q — not a top-level metadata field, and the stored value is not a JSON object with named fields", *field)
 		}
 		v, ok = bundle[*field]
@@ -473,8 +539,8 @@ func cmdRm(fs *flag.FlagSet, args []string) error {
 
 // cmdLs lists the secrets the caller can see.
 //
-// The scoping is the point: asking for `/` as a user granted on `/team-a`
-// returns `/team-a/...`, not everything. The server does the filtering, so
+// The scoping is the point: asking for `/` as a user granted on `/team_a`
+// returns `/team_a/...`, not everything. The server does the filtering, so
 // this command shows what is actually visible rather than what the grants
 // suggest should be — which is how a person discovers that a grant is
 // missing.
@@ -595,10 +661,16 @@ func noResultsMessage(prefix string) string {
 // would make the CLI disagree with the thing it is talking to, for a
 // difference nobody can observe.
 //
-// The remaining checks — `//`, `.`, `..`, control characters — are shared in
-// spirit with normalizeArgPath and are duplicated rather than imported, for
-// the same reason: the client must not depend on the server's validator as
-// its only gate.
+// The remaining checks are shared with normalizeArgPath through
+// checkSegments. What is deliberately NOT shared is the server's validator:
+// this function has to reject a bad path on its own, before any request is
+// made, because the whole value of client-side validation is that
+// `keyring set /a//b` fails as exit 2 in the shell that typed it instead of
+// as a 400 the person has to go and read a server log to understand. It does
+// import the alphabet and the limits rather than restating them, though —
+// two copies of the segment alphabet is how the CLI ends up accepting a path
+// the server refuses, which is the one disagreement that costs a person a
+// round trip and an error message about a character they were told was fine.
 func normalizePrefix(arg string) (string, error) {
 	p := strings.TrimSpace(arg)
 	if p == "" {
@@ -615,26 +687,8 @@ func normalizePrefix(arg string) (string, error) {
 		// Was only slashes: `///` is not a prefix anyone means.
 		return "", usagef("invalid prefix %q: must be / or a path like /services", arg)
 	}
-	if strings.Contains(p, "//") {
-		return "", usagef("invalid prefix %q: must not contain //", p)
-	}
-	segments := strings.Split(strings.Trim(p, "/"), "/")
-	for _, seg := range segments {
-		if seg == "" {
-			return "", usagef("invalid prefix %q: empty segment", p)
-		}
-		if seg == "." || seg == ".." {
-			return "", usagef("invalid prefix %q: segment %q is not allowed — "+
-				"prefixes are literal, never resolved", p, seg)
-		}
-		for i := 0; i < len(seg); i++ {
-			if seg[i] <= 0x20 || seg[i] == 0x7f {
-				return "", usagef("invalid prefix %q: contains a control character", p)
-			}
-		}
-	}
-	if len(p) > 512 {
-		return "", usagef("invalid prefix: %d bytes is longer than the 512 byte limit", len(p))
+	if err := checkSegments(p); err != nil {
+		return "", err
 	}
 	return p, nil
 }
@@ -642,9 +696,9 @@ func normalizePrefix(arg string) (string, error) {
 // normalizeArgPath validates a path given as a positional argument.
 //
 // It runs the same rules the server does — no leading slash required, no
-// `..`, no `//` — so that a bad path fails here with a usage error instead of
-// round-tripping as a 400 from the server. The server still checks: this is
-// a courtesy, not the control.
+// `..`, no `//`, no character outside the segment alphabet — so that a bad
+// path fails here with a usage error instead of round-tripping as a 400 from
+// the server. The server still checks: this is a courtesy, not the control.
 func normalizeArgPath(arg string) (string, error) {
 	p := strings.TrimSpace(arg)
 	if p == "" {
@@ -653,9 +707,11 @@ func normalizeArgPath(arg string) (string, error) {
 	if !strings.HasPrefix(p, "/") {
 		p = "/" + p
 	}
-	// The checks below mirror internal/paths. Duplicated deliberately: the
-	// CLI must not import the server's validation as its only gate, or a
-	// refactor there silently changes what the client accepts.
+	// The checks below mirror internal/paths. The alphabet and the bounds are
+	// imported from there rather than restated, so the two cannot disagree
+	// about what a path may contain; the shape checks (a leading slash, a
+	// trailing slash) are applied locally because they are the ones the
+	// server will not see — it only ever receives an already-formed path.
 	if strings.Contains(p, "//") {
 		return "", usagef("invalid path %q: must not contain //", p)
 	}
@@ -663,26 +719,73 @@ func normalizeArgPath(arg string) (string, error) {
 		return "", usagef("invalid path %q: must not end with / — "+
 			"that names a prefix, which `keyring ls` takes", p)
 	}
-	segments := strings.Split(strings.Trim(p, "/"), "/")
-	for _, seg := range segments {
-		if seg == "" {
-			return "", usagef("invalid path %q: empty segment", p)
-		}
-		if seg == "." || seg == ".." {
-			return "", usagef("invalid path %q: segment %q is not allowed — "+
-				"paths are literal, never resolved", p, seg)
-		}
-		for i := 0; i < len(seg); i++ {
-			if seg[i] <= 0x20 || seg[i] == 0x7f {
-				return "", usagef("invalid path %q: contains a control character", p)
-			}
-		}
-	}
-	if len(p) > 512 {
-		return "", usagef("invalid path: %d bytes is longer than the 512 byte limit", len(p))
+	if err := checkSegments(p); err != nil {
+		return "", err
 	}
 	return p, nil
 }
+
+// checkSegments applies the rules every segment shares: no empty segment, no
+// `.` or `..`, nothing outside the alphabet, and within the length bounds.
+//
+// One function rather than a copy in each of the two normalizers above. They
+// differ only in whether a trailing slash is an error, and duplicating the
+// per-segment loop is how a rule gets added to one and forgotten in the other
+// — which for the alphabet means a path the CLI accepts and the server
+// refuses.
+//
+// Errors come back as usageError, so a bad segment is exit 2 whether it
+// arrived as a secret path or as a listing prefix.
+func checkSegments(p string) error {
+	segments := strings.Split(strings.Trim(p, "/"), "/")
+	if len(segments) > paths.MaxSegments {
+		return usagef("invalid path %q: %d segments is more than the %d allowed",
+			p, len(segments), paths.MaxSegments)
+	}
+	for _, seg := range segments {
+		if seg == "" {
+			return usagef("invalid path %q: empty segment", p)
+		}
+		if seg == "." || seg == ".." {
+			return usagef("invalid path %q: segment %q is not allowed — "+
+				"paths are literal, never resolved", p, seg)
+		}
+		if len(seg) > paths.MaxSegmentLength {
+			return usagef("invalid path %q: segment %q is longer than the %d allowed",
+				p, seg, paths.MaxSegmentLength)
+		}
+		for i := 0; i < len(seg); i++ {
+			b := seg[i]
+			// Control characters are called out separately from the rest of
+			// the alphabet because the message matters: "contains a control
+			// character" tells someone their path has a newline in it, and a
+			// path that reads as a control character is almost always a shell
+			// quoting mistake they can fix.
+			if b <= 0x20 || b == 0x7f {
+				return usagef("invalid path %q: segment %q contains a control character", p, seg)
+			}
+			if !segmentByteAllowed(b) {
+				return usagef("invalid path %q: %q is not allowed in a segment — "+
+					"a segment may contain ASCII letters, digits, %s and %s", p, string(b), ".", "_")
+			}
+		}
+	}
+	if len(p) > paths.MaxPathLength {
+		return usagef("invalid path %q: %d bytes is longer than the %d allowed",
+			p, len(p), paths.MaxPathLength)
+	}
+	return nil
+}
+
+// segmentByteAllowed mirrors internal/paths.allowed.
+//
+// It is asked of internal/paths for the answer rather than kept as its own
+// switch, and that is the point: the server is the authority on what a path
+// may contain, and a client that maintains a second opinion is a client that
+// will eventually disagree with it. paths.AllowedByte is exported for exactly
+// this caller — the CLI has to reject the path before it becomes a request,
+// and reimplementing the rule to do so is how the two drift.
+func segmentByteAllowed(b byte) bool { return paths.AllowedByte(b) }
 
 // escapePath percent-encodes each segment of an already-validated path.
 //
@@ -692,6 +795,14 @@ func normalizeArgPath(arg string) (string, error) {
 // here since the server's routing and the ACL both treat a slash as a
 // boundary, and a form that collapsed them would let one path be checked
 // against another.
+//
+// On a valid path this is now the identity function: the segment alphabet is
+// letters, digits, `.` and `_`, and all four are unreserved in RFC 3986, so
+// nothing a user can type is rewritten on the way out. It still encodes,
+// because encoding an untrusted string correctly is not a property worth
+// having only while the current alphabet happens to cooperate — and the day
+// someone widens the alphabet, the request that silently stopped being
+// encoded is the one nobody would notice.
 func escapePath(path string) string {
 	trimmed := strings.TrimPrefix(path, "/")
 	segs := strings.Split(trimmed, "/")
@@ -740,6 +851,18 @@ func explainSecretError(err error, path, server string) error {
 func isNotFound(err error) bool {
 	var apiErr *APIError
 	return errors.As(err, &apiErr) && apiErr.Status == 404
+}
+
+// isBarePasswordField reports whether asking for `field` on a value that is
+// not a bundle should return the value itself.
+//
+// Only `password`, and only for a value that is not a JSON object — a bundle
+// that happens to lack the key asked for is a real error and still reports the
+// keys it does have. Widening this to any field name would make `--field
+// cert` return an entire certificate bundle, which is not an answer to any
+// question anybody asked.
+func isBarePasswordField(field, value string) bool {
+	return field == "password" && strings.TrimSpace(value) != ""
 }
 
 // isTerminalStdin reports whether stdin is a terminal.

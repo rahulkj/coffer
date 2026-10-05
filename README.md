@@ -36,6 +36,7 @@ audit — it does completely.
 
 ## Contents
 
+- [Install](#install)
 - [Quick start](#quick-start)
 - [Concepts](#concepts)
 - [`keyring` — the CLI](#keyring--the-cli)
@@ -46,6 +47,106 @@ audit — it does completely.
 - [Development](#development)
 - [Project layout](#project-layout)
 - [OpenCode skills](#opencode-skills)
+
+---
+
+## Install
+
+### Homebrew
+
+```sh
+# macOS and Linux, from the formula in this repository
+brew install --formula https://raw.githubusercontent.com/rahulkj/coffer/main/Formula/coffer.rb
+
+# a specific release rather than main
+brew install --formula https://raw.githubusercontent.com/rahulkj/coffer/v1.0.0/Formula/coffer.rb
+```
+
+This installs both binaries: **`keyring`**, the CLI, and **`cofferd`**, the
+server. If you only want the CLI, ignore `cofferd` — `brew` puts both on your
+`PATH` and nothing else changes.
+
+Pointing `brew` at a URL rather than using a tap is deliberate. A tap is a
+second repository that has to be kept in step with this one, and the failure
+mode of a stale tap is a formula that quietly installs an old binary — which
+for a tool whose job is fetching credentials is not a small thing.
+
+To get a plain `brew install coffer`, create a tap that points at the same
+formula:
+
+```sh
+brew tap-new rahulkj/coffer        # in a repository named homebrew-coffer
+brew install rahulkj/coffer
+```
+
+<details>
+<summary>About the checksums in the formula</summary>
+
+[`Formula/coffer.rb`](Formula/coffer.rb) pins a `sha256` for each platform's
+tarball. That checksum is meaningful because the release artifacts are
+**reproducible**: `make dist` on any machine produces the same bytes CI did,
+since `ci/release` fixes the archive's timestamp, ownership and member order
+and builds with `-trimpath -buildvcs=false`. A checksum mismatch therefore
+means the artifact is not the one the formula describes — Homebrew refusing to
+install something unexpected, which is the correct outcome and a loud one.
+
+To rebuild the artifacts locally and compare them with the published ones:
+
+```sh
+make dist VERSION=v1.0.0
+diff <(sort dist/SHA256SUMS) <(curl -sL \
+  https://github.com/rahulkj/coffer/releases/download/v1.0.0/SHA256SUMS | sort)
+```
+
+The one input the reproducibility cannot absorb is the Go toolchain itself: a
+different patch release can produce different bytes. That is why the formula
+downloads the published tarball rather than building from source.
+
+</details>
+
+### Direct download
+
+Every release publishes four tarballs — `darwin_arm64`, `darwin_amd64`,
+`linux_arm64`, `linux_amd64` — each containing `keyring` and `cofferd`, plus a
+`SHA256SUMS` file and release notes listing every digest inline.
+
+```sh
+VERSION=v1.0.0
+PLATFORM=darwin_arm64        # or darwin_amd64, linux_arm64, linux_amd64
+BASE="https://github.com/rahulkj/coffer/releases/download/$VERSION"
+TARBALL="coffer_${VERSION#v}_$PLATFORM"
+
+curl -sLO "$BASE/$TARBALL.tar.gz"
+curl -sLO "$BASE/SHA256SUMS"
+
+# verify BEFORE extracting: this file is a set of credentials
+shasum -a 256 -c SHA256SUMS --ignore-missing    # sha256sum -c on Linux
+
+tar xzf "$TARBALL.tar.gz"
+sudo install -m 0755 "$TARBALL/keyring" /usr/local/bin/
+sudo install -m 0755 "$TARBALL/cofferd"  /usr/local/bin/
+```
+
+### From source
+
+```sh
+git clone https://github.com/rahulkj/coffer && cd coffer
+make build                        # ./bin/cofferd and ./bin/keyring
+make install                      # keyring only, into $(go env GOPATH)/bin
+PREFIX=/usr/local make install    # or somewhere else
+```
+
+`make install` installs only `keyring`, because that is the one you want as a
+command. Use `make build` and copy both yourself if you are running your own
+server.
+
+### Check what you installed
+
+```sh
+keyring --version      # a release reports v1.0.0; a local build reports a commit, or "dev"
+cofferd -version
+keyring passgen        # works with no server, no session and no network
+```
 
 ---
 
@@ -77,7 +178,7 @@ printf 'hunter2-but-longer' | ./bin/keyring set services/api/db/password
 ```
 
 Run `make smoke` instead and it does all of that for you, against the built
-binaries, and exits non-zero if any of 40 assertions disagrees.
+binaries, and exits non-zero if any of 90 assertions disagrees.
 
 ---
 
@@ -90,7 +191,7 @@ Secrets live at hierarchical paths, like file paths:
 ```
 /services/api/db/password
 /services/api/tls/tls.crt
-/team-a/deploy/token
+/team_a/deploy/token
 ```
 
 Rules are **strict and reject rather than repair**:
@@ -101,8 +202,25 @@ Rules are **strict and reject rather than repair**:
 | must not end with `/` | `/services/api/` |
 | no `//` | `/services//api` |
 | no `.` or `..` segments | `/services/../etc` |
-| ASCII letters, digits, `. _ - @ + :` only | `/services/api pword` |
+| ASCII letters, digits, `.` and `_` only | `/services/api pword` |
 | ≤ 512 chars, ≤ 32 segments, ≤ 128 per segment | — |
+
+The alphabet is letters, digits, `.` and `_` — and nothing else. That is
+narrower than it needs to be for spelling, and it buys three things:
+
+* **`:` is gone**, and a grant is written `<prefix>:<modes>`. With a colon
+  allowed inside a prefix, `/a:b:read` had two readings; now it has one.
+* **`-`, `@` and `+` are gone.** Each means something different in a different
+  context — a flag, a TOML table header, a `+` some tools decode to a space in
+  a query string — and a path segment has to be the same token in a shell, a
+  YAML key and a URL path component.
+* **`escapePath` is now the identity on a valid path.** All four characters
+  are unreserved in RFC 3986, so nothing you can type is rewritten on the way
+  out. A stolen row cannot be "renamed in place" to a different path.
+
+`.` survives because a secret whose name ends in an extension is a real thing —
+`/services/tls/tls.crt` — and `_` is the one character allowed to join words
+inside a segment, since a slash already separates hierarchy.
 
 The obvious convenience — collapsing `//`, stripping a trailing slash,
 resolving `..` — would make the string a user typed and the string the ACL is
@@ -120,13 +238,13 @@ An administrator assigns a user grants of the form
 `<prefix>:<modes>`, where modes is `read`, `write`, or both:
 
 ```sh
-keyring users grant alice --grant /team-a:read,write
+keyring users grant alice --grant /team_a:read,write
 keyring users grant alice --grant /services/api:read    # read-only
 keyring users grant bob   --grant /:read               # everything, no writes
 ```
 
-* A grant covers a prefix and everything under it: `/team-a` covers
-  `/team-a/deploy/token`.
+* A grant covers a prefix and everything under it: `/team_a` covers
+  `/team_a/deploy/token`.
 * Overlapping grants take the **most specific prefix** — `/services/api:read`
   beats `/services:write` for a path under `/services/api`.
 * Administrators implicitly hold `/:read,write`.
@@ -152,6 +270,7 @@ Sessions:
   whoami     who am I, and what am I granted
   status     server health and this client's configuration
   keygen     generate a master encryption key
+  passgen    generate a password or a token
   certgen    generate a self-signed certificate
 
 Secrets:
@@ -159,6 +278,9 @@ Secrets:
   get        fetch a secret by path
   rm         delete a secret by path
   ls         list the secrets you can see
+  rotate     replace the value at an existing path
+  export     write every secret you can read to one document
+  import     write a document's secrets into the store
 
 Administration:
   users      list, create, inspect and remove users
@@ -180,11 +302,15 @@ Per-command:
 * `get --field value` — one field of a JSON document (metadata field, or, falling through to the stored value when that holds a JSON object, one of its keys)
 * `set --file ./pwd.txt` — read from a file instead of stdin
 * `set --force` — overwrite an existing path
+* `set --generate` — generate the value instead of supplying one, and print it
 * `ls --long` — version, key id and note
 * `rm --if-exists` — exit `0` when the path is already gone
 * `audit --denied` / `--actor name` / `-f` — filter, or follow
 
-**Short flag aliases.** Every long flag has a short alias:
+**Short flag aliases.** Every long flag on the session and secret commands has
+a short alias. `passgen`, `rotate`, `certgen` and `export`/`import` carry only
+the aliases a script actually types — `-L` (length), `-y` (force), `-u`,
+`-n`, `-o`, `-i`, `-P` — and leave the rest long-form.
 
 | Long | Short | Long | Short | Long | Short |
 |---|---|---|---|---|---|
@@ -197,8 +323,100 @@ Per-command:
 | `--if-exists` | `-e` | `--prefix` | `-P` | `--recursive` | `-r` |
 | `--actor` | `-a` | `--denied` | `-d` | `--limit` | `-l` |
 | `--out` | `-o` | `--env` | `-e` | `--key-id` | `-k` |
+| `--length` | `-L` | | | | |
 
 Context-dependent collisions: `-f` is `--field` in `set`/`get` but `--force` in `rm`/`users delete`; `-r` is `--raw` in `get`, `--recursive` in `ls`, `--role` in `users create/update`; `-p` is `--password` in `login`/`set`, `--new-password` in `users update`; `-e` is `--env` in `keygen`, `--enable` in `users update`, `--if-exists` in `rm`; `-d` is `--denied` in `audit`, `--disable` in `users update`.
+
+### Generating passwords and tokens
+
+`keyring passgen` mints a password. It works with **no server, no session and
+no network**, because that is the situation you reach for it in:
+
+```sh
+keyring passgen                              # 24 chars, printed
+keyring passgen --length 64 --alphabet hex   # for a field that must be hex
+keyring passgen --alphabet alnum --symbols   # add punctuation
+```
+
+| Flag | Effect |
+|---|---|
+| `--length N` / `-L` | how many characters — 12 to 1024, default 24 |
+| `--alphabet A` | `readable` (default), `alnum`, `hex`, `base64` |
+| `--symbols` | add `-_=+.@`; refused with `hex`, which would stop being hex |
+| `--store PATH` | store it (see below) |
+| `--username U` | store as a `username`+`password` bundle |
+| `--show` | print the value once |
+| `--local` | generate here and `PUT` it, instead of asking the server |
+| `--force` | replace an existing value without asking |
+
+**The server mints by default.** `passgen --store` asks `cofferd` to generate
+the value, and the value is **never sent over the wire and never returned**
+unless you pass `--show`:
+
+```sh
+# the token is created inside the server. Nobody — including you — ever sees it.
+keyring passgen --store /tokens/api
+
+# ...and read it back when you genuinely need to
+keyring get /tokens/api --raw
+```
+
+That is the whole reason the endpoint exists. Every copy of a credential is a
+copy that has to be rotated when it leaks, and a token minted for a service
+should never be readable by the person who minted it. `--local` is the escape
+hatch for minting something you intend to read, and for minting while the
+generate endpoint is unreachable.
+
+**A value with no username is stored as a bare password**, not as a JSON
+bundle. An API token, a webhook signing secret, a shared secret for something
+that authenticates by possession alone — none of those has a username, and
+forcing each into `{"username": "", "password": …}` would mean every consumer
+has to unwrap JSON to reach the value. `keyring set /tokens/api --password X`
+does the same thing by hand.
+
+```sh
+# the same three ways to store a bare password
+keyring passgen --store /tokens/api
+keyring set /tokens/api --generate --length 64
+keyring set /tokens/api --password "$SOME_VALUE"
+```
+
+With a username, it is a bundle, and you read the pieces back individually:
+
+```sh
+keyring passgen --store /prod/db --username app --length 40
+keyring get /prod/db --field username      # app
+keyring get /prod/db --field password
+```
+
+### Rotating
+
+`keyring rotate <path>` replaces the value at an existing path and **leaves
+everything else standing** — the note, the bundle shape, and for a certificate
+its subject, SANs, key algorithm and validity period.
+
+```sh
+keyring rotate /tokens/api --show                 # new password, same path
+keyring rotate /tokens/api --length 64
+keyring rotate /prod/db --local                   # new password, username kept
+keyring rotate /prod/tls/wildcard                 # re-issue the stored certificate
+keyring rotate /prod/tls/wildcard --days 90       # ...with a different validity
+keyring rotate /prod/tls/leaf --ca-path /prod/tls/ca   # re-sign with a CA in Coffer
+```
+
+* It **refuses a path that does not exist** — creating one by typo is how you
+  end up with two credentials and use neither.
+* A `username`+`password` bundle needs `--local`. The server replaces a whole
+  value and cannot be asked to keep the other fields, so rotating a bundle
+  there would discard your username; the CLI refuses rather than doing it.
+* A certificate rotation reads the stored certificate and re-issues from it, so
+  you do not have to remember what you issued. A **new private key** every
+  time — otherwise the rotation does nothing for whoever has the old one.
+* A certificate bundle carrying a `ca` field cannot be re-signed without that
+  CA's key, so it needs `--ca-path` or `--ca-cert`/`--ca-key`. It refuses
+  rather than quietly self-signing something that chains to nothing.
+* `--dns` **replaces** the SAN list rather than adding to it, so a hostname can
+  actually be removed.
 
 **Certificate generation.** `keyring certgen` creates a self-signed certificate with optional SANs and stores it as a bundle:
 
@@ -209,11 +427,72 @@ keyring certgen --cn *.example.com --dns *.example.com --dns example.com --days 
 # With IP SANs, written to files
 keyring certgen --cn api.example.com --dns api.example.com --ip 10.0.0.1 --out-cert cert.pem --out-key key.pem
 
-# Signed by a CA (the CA cert+key are read locally, never sent to the server)
+# Signed by a CA in files (the CA cert+key are read locally, never sent to the server)
 keyring certgen --cn *.example.com --ca-cert ca.pem --ca-key ca.key --store /prod/tls/leaf
+
+# ...or signed by a CA that lives in Coffer itself, so its key never leaves
+keyring certgen --cn api.example.com --ca-path /prod/tls/ca --store /prod/tls/leaf
 ```
 
-The private key is generated locally and never leaves the machine. Only the resulting PEM bundle is sent to the server.
+The private key is generated locally and never leaves the machine. Only the resulting PEM bundle is sent to the server. A self-signed cert carries `KeyUsageCertSign`, so `certgen` can also make the CA the others are signed by.
+
+### Backup and restore: `export` and `import`
+
+`export` writes every secret you can read into one JSON or YAML document.
+`import` reads one back. It is the highest-risk command in the CLI, and it is
+deliberately awkward about it:
+
+```sh
+keyring export --out backup.json --force                  # 0600, plaintext
+keyring export /team_a --format yaml --out team_a.yaml --force
+keyring export --force > all-secrets.json                  # stdout, for a pipe
+```
+
+* It **never runs implicitly** — there is no `ls --values`, no `get --all`.
+* It **confirms, naming how many secrets are about to leave**, and refuses
+  rather than guessing when there is no terminal to ask.
+* A file written by `--out` is **0600**, re-applied even over an existing file.
+* It only ever exports **what your grants already let you read**. A user
+  granted on `/team_a` exports `/team_a`, and nothing else.
+
+```json
+{
+  "version": 1,
+  "exported_at": "2026-10-05T04:50:38Z",
+  "server": "https://coffer.example.com",
+  "count": 3,
+  "secrets": [
+    { "path": "/tokens/api", "value": "…", "note": "ingest token" }
+  ]
+}
+```
+
+The document holds exactly the three things a `set` can write — `path`,
+`value`, `note` — and not the version, key id or timestamps, which are the
+server's to assign. Two exports of an unchanged store are byte-identical, so a
+backup is diffable and a diff means something.
+
+Import is the restore:
+
+```sh
+keyring import --file backup.json --dry-run      # what would change
+keyring import --file backup.json --force        # do it
+cat backup.yaml | keyring import --force        # a pipe, for CI
+```
+
+* `--dry-run` reports every path it would create or replace and writes nothing.
+* The document is **validated in full before any of it is written**: a bad path,
+  a duplicate, an unknown field, or a version this build does not understand
+  stops the whole import rather than leaving a store that eleven of twelve
+  entries describe.
+* The encoding is **detected from the content**, so a `.json` file holding YAML
+  is read rather than refused.
+* An import is **N ordinary writes**, each authorized by your grants on its own
+  path and audited as `secret.write`. There is no server-side bulk mode — that
+  would be the same authority with a much larger blast radius.
+
+**Treat an export as a live credential.** It is plaintext, it holds every
+secret you could read, and a copy of it is a copy of all of them.
 
 **What kinds of secrets can Coffer store?** The value model is deliberately simple — one string per path, optionally a JSON object of named fields — which covers:
 
@@ -222,9 +501,14 @@ The private key is generated locally and never leaves the machine. Only the resu
 | Plain text / config | `set --value` or stdin | `keyring set /prod/app/config --value 'debug=true'` |
 | JSON config | `set --value` with JSON | `keyring set /prod/app/config --value '{"debug":true,"port":8080}'` |
 | Username + password | `set --username --password` | `keyring set /prod/db --username app --password 'secret'` |
+| **Password only, no username** | **`set --password`** | **`keyring set /tokens/api --password "$TOKEN"`** |
+| **Generated password** | **`set --generate`** | **`keyring set /tokens/api --generate --length 64`** |
+| **Generated, minted server-side** | **`passgen --store`** | **`keyring passgen --store /tokens/api`** |
 | PEM bundle (cert+key+ca) | `set --field` | `keyring set /prod/tls --field cert=c.pem --field key=k.pem` |
 | Self-signed cert | `certgen --store` | `keyring certgen --cn *.example.com --dns *.example.com --store /prod/tls/wildcard` |
-| API token / opaque | `set --value` or stdin | `printf 'tok' \| keyring set /prod/api-token` |
+| **CA-signed cert** | **`certgen --ca-path`** | **`keyring certgen --cn api.example.com --ca-path /prod/tls/ca --store /prod/tls/leaf`** |
+| **Rotated cert** | **`rotate`** | **`keyring rotate /prod/tls/leaf --ca-path /prod/tls/ca`** |
+| API token / opaque | `set --value` or stdin | `printf 'tok' \| keyring set /prod/api_token` |
 | Connection string | `set --value` | `keyring set /prod/db_url --value 'postgres://...'` |
 | SSH key | `set --file` | `keyring set /prod/ssh/id_rsa --file ~/.ssh/id_rsa` |
 | Binary / base64 | `set --value` with base64 | `keyring set /prod/blob --value "$(base64 < file.bin)"` |
@@ -328,6 +612,7 @@ cofferd -version        print version
 | `GET /api/v1/auth/me` | identity and effective grants |
 | `GET`, `PUT`, `DELETE /api/v1/secrets/<path>` | read, write, delete |
 | `GET /api/v1/secrets?prefix=/` | list |
+| `POST /api/v1/secrets/generate` | **mint a password server-side and store it** |
 | `GET`, `POST /api/v1/users`, `PATCH`, `DELETE` on `/api/v1/users/{name}` | administration |
 | `GET /api/v1/audit` | the access log |
 | `GET /healthz` | liveness — **does not touch the database** |
@@ -337,6 +622,50 @@ Two probes, not one, and the difference matters: a Postgres blip must **drain
 traffic, not restart pods**. Restarting cannot fix an unreachable database,
 and it takes down a process that would have recovered the moment the database
 returned.
+
+### Generating server-side
+
+`POST /api/v1/secrets/generate` takes the **path in the body**, not in the URL.
+The obvious REST spelling — `POST /api/v1/secrets/<path>/generate` — wins route
+precedence over the wildcard it shares a prefix with, so a secret whose path
+is literally `/services/generate` would stop being readable, writable and
+deletable. Keeping the verb off the path leaves every path reachable by every
+verb.
+
+```jsonc
+{
+  "path": "/tokens/api",     // required
+  "length": 32,              // 12–1024, default 24
+  "alphabet": "hex",         // readable | alnum | hex | base64
+  "symbols": false,          // add -_=+.@
+  "username": "",            // set it and the value is stored as a bundle
+  "note": "",                // an existing note is kept when this is empty
+  "reveal": false,           // return the value in the response — off by default
+  "overwrite": false         // replace an existing value; 409 without it
+}
+```
+
+Four properties worth knowing:
+
+* **The value is never sent in the request**, and `reveal` is `false` by
+  default. The endpoint exists so a token can be minted without it ever
+  crossing the network or being seen by whoever asked for it.
+* **An existing value is a `409`**, not a silent rotation. A script that
+  re-runs `passgen --store` cannot invalidate a live credential by accident.
+  The refusal names the current version and who last wrote it.
+* **`overwrite` on a path that does not exist is also a `409`** — a command
+  that says "replace" must never be the thing that created a credential.
+* **A note that is not re-sent is kept.** A generate replaces the value at a
+  path; it is not a second `PUT` with a chance to quietly drop the metadata
+  describing it.
+
+Only passwords. The server does not generate certificates: a private key
+created next to the master key that opens every secret is a private key
+created in the worst available place.
+
+There is **no bulk endpoint** — not for import, not for export. Both are N
+ordinary requests, each authorized on its own path and audited as
+`secret.write`, so neither is the same authority with a bigger blast radius.
 
 ### Healthcheck
 
@@ -431,6 +760,15 @@ Other properties:
 
 * **No plaintext in the audit log.** The path is always recorded; the value
   never. `keyring audit` is safe to pipe anywhere.
+* **Generating and rotating are distinct audit verbs.** `secret.generate` for
+  a value minted onto an empty path, `secret.rotate` for one that replaced an
+  existing value — the same question, "when did this credential change", has a
+  different answer depending on which. A revealed value is *also* audited as
+  `secret.read`, so "was this ever shown to anybody" is answerable.
+  (`keyring rotate` on a certificate is a `PUT` server-side, so it appears as
+  `secret.write`: the server cannot tell a rotation from a `set`.)
+* **Export is not a privilege.** It walks the paths your grants already cover.
+  There is no endpoint that returns many secrets at once.
 * **Last-enabled-admin guard** — deleting or disabling the final enabled
   administrator returns `409`, so a bad script cannot lock you out of your
   own server.
@@ -515,7 +853,8 @@ The image ships both binaries (`/cofferd`, `/keyring`), runs as
 ```sh
 make check     # fmt + vet + test — what CI runs
 make race      # the same tests under the race detector
-make smoke     # boot a server, drive the CLI, 40 assertions
+make smoke     # boot a server, drive the CLI, 90 assertions
+make dist VERSION=v1.0.0   # the release tarballs + SHA256SUMS, reproducibly
 make run-sqlite       # no Postgres at all
 make dev-up           # local Postgres via docker compose
 make render validate  # render the manifest and check it
@@ -527,6 +866,24 @@ concurrent requests against a shared store and a shared key ring, and a data
 race there is a correctness bug that only ever appears under load — the
 default run does not detect it.
 
+### Releasing
+
+```sh
+make check && make smoke          # what CI runs
+git tag v1.0.0 && git push origin v1.0.0
+```
+
+Pushing a `v*` tag triggers the `release` job, which builds the four platform
+tarballs with `ci/release`, verifies each one (structure and architecture for
+all four, a real execution for the runner's own platform), and publishes them
+to a GitHub release with the checksums inline in the notes.
+
+The artifacts are **reproducible**, which is what lets `Formula/coffer.rb`
+carry a literal `sha256`: the archive's timestamp, ownership and member order
+are fixed and the binaries are built with `-trimpath -buildvcs=false`, so
+`make dist` here produces the bytes CI produced. When you cut a release,
+update `version` and the four `sha256` values in `Formula/coffer.rb`.
+
 ### Layout
 
 ```
@@ -536,9 +893,12 @@ internal/cli/         command tree, config, HTTP client, rendering
 internal/crypto/      envelope encryption — the only place plaintext exists
 internal/paths/       path validation and prefix matching
 internal/auth/        Argon2id, password policy, token hashing
+internal/rng/         the CSPRNG draws behind generated credentials
 internal/store/       one SQL layer for Postgres and SQLite
 internal/server/      HTTP handlers, authz, bootstrap, audit
 ci/                   build-deploy, setup-gh-secrets, smoke, validate-manifest
+ci/release/           the reproducible release packer
+Formula/              the Homebrew formula
 k8s/                  the manifest template
 ```
 

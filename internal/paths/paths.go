@@ -40,10 +40,31 @@ var (
 
 // allowed reports whether a byte may appear inside a single path segment.
 //
-// The alphabet is ASCII letters, digits, and `. _ - @ + :`. Everything else —
-// spaces, slashes, backslashes, control bytes, non-ASCII — is rejected rather
-// than percent-encoded, because a path that needs escaping is a path that gets
-// escaped differently by the next tool that touches it.
+// The alphabet is ASCII letters, ASCII digits, `.` and `_`. Nothing else.
+//
+// The set was narrowed from `. _ - @ + :` because every character outside it
+// bought something for one tool and cost something for another:
+//
+//   - `:` was the worst of them. A grant is written `<prefix>:<modes>`, so a
+//     colon inside a prefix made `/a:b:read` parse as the prefix `/a` with
+//     the nonsense mode `b:read`. The grant syntax was ambiguous by
+//     construction and the alphabet is what resolves it.
+//   - `-`, `@` and `+` are punctuation that means something different in a
+//     different context every time: a flag, an `@` in a TOML table header, a
+//     `+` in a query string that some tools decode to a space. A path
+//     segment is an unquoted token in a shell, a YAML key and a URL path
+//     component, and the shortest alphabet all three agree on is the one to
+//     require.
+//   - Spaces, slashes, backslashes, control bytes and non-ASCII were always
+//     refused, because a path that needs percent-encoding is a path the next
+//     tool encodes differently.
+//
+// `.` survives because a secret whose name ends in a file extension is a
+// real and common thing — `/services/tls/tls.crt` — and refusing the dot
+// would push those to `tlscrt`, which is less readable and no safer. `_`
+// survives as the one character allowed to join words in a segment, since a
+// slash already separates hierarchy and a multi-word segment needs some way
+// to say so.
 func allowed(b byte) bool {
 	switch {
 	case b >= 'a' && b <= 'z':
@@ -52,11 +73,22 @@ func allowed(b byte) bool {
 		return true
 	case b >= '0' && b <= '9':
 		return true
-	case b == '.' || b == '_' || b == '-' || b == '@' || b == '+' || b == ':':
+	case b == '.' || b == '_':
 		return true
 	}
 	return false
 }
+
+// AllowedByte is allowed, exported for the one other caller that needs the
+// same answer: the CLI, which has to refuse a bad path before it becomes a
+// request.
+//
+// Exported rather than left as a second switch inside internal/cli on
+// purpose. A client with its own opinion of the alphabet is a client that
+// eventually disagrees with the server — accepting a path the server refuses,
+// which costs a round trip and an error message about a character the user
+// was just told was fine. Sharing the predicate cannot drift; a copy can.
+func AllowedByte(b byte) bool { return allowed(b) }
 
 // Validate checks a full secret path and returns it unchanged.
 //
@@ -98,7 +130,11 @@ func Validate(p string) (string, error) {
 		}
 		for i := 0; i < len(seg); i++ {
 			if !allowed(seg[i]) {
-				return "", fmt.Errorf("%w: %q", ErrBadChar, seg[i])
+				// The whole segment and the whole alphabet, not just the
+				// offending byte: the question someone asks is "so what
+				// CAN I write", and a lone %q for '-' does not answer it.
+				return "", fmt.Errorf("%w: %q in segment %q — a segment may contain "+
+					"ASCII letters, digits, %s and %s", ErrBadChar, seg[i], seg, ".", "_")
 			}
 		}
 	}

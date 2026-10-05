@@ -293,13 +293,13 @@ func TestGrantEnforcementOverHTTP(t *testing.T) {
 	admin := &client{t: t, base: ts.URL}
 	admin.token = admin.login("admin", "correct-horse-battery-staple")
 
-	// Create a read-only user granted on /team-a only.
+	// Create a read-only user granted on /team_a only.
 	resp, body := admin.do("POST", "/api/v1/users", map[string]any{
 		"username": "alice",
 		"password": "another-strong-passphrase",
 		"role":     "user",
 		"grants": []map[string]any{
-			{"prefix": "/team-a", "can_read": true, "can_write": false},
+			{"prefix": "/team_a", "can_read": true, "can_write": false},
 		},
 	})
 	if resp.StatusCode != http.StatusCreated {
@@ -310,44 +310,44 @@ func TestGrantEnforcementOverHTTP(t *testing.T) {
 	alice.token = alice.login("alice", "another-strong-passphrase")
 
 	// Alice can read her own path.
-	resp, _ = alice.do("PUT", "/api/v1/secrets/team-a/token",
-		map[string]string{"value": "team-a-value"})
+	resp, _ = alice.do("PUT", "/api/v1/secrets/team_a/token",
+		map[string]string{"value": "team_a_value"})
 	// She cannot write it — read-only.
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("read-only user PUT = %d, want 403", resp.StatusCode)
 	}
 
 	// Admin writes it for her.
-	resp, body = admin.do("PUT", "/api/v1/secrets/team-a/token",
-		map[string]string{"value": "team-a-value"})
+	resp, body = admin.do("PUT", "/api/v1/secrets/team_a/token",
+		map[string]string{"value": "team_a_value"})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("admin PUT = %d, body %v", resp.StatusCode, body)
 	}
 	_ = body
 
 	// Alice can now read it.
-	resp, body = alice.do("GET", "/api/v1/secrets/team-a/token", nil)
+	resp, body = alice.do("GET", "/api/v1/secrets/team_a/token", nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("alice GET = %d, body %v", resp.StatusCode, body)
 	}
-	if body["value"] != "team-a-value" {
+	if body["value"] != "team_a_value" {
 		t.Errorf("value = %v", body["value"])
 	}
 
 	// Alice cannot read outside her grant: 403, and the message names the
 	// path and her grants so she knows exactly what to ask for.
-	resp, body = admin.do("PUT", "/api/v1/secrets/team-b/token",
-		map[string]string{"value": "team-b-secret"})
+	resp, body = admin.do("PUT", "/api/v1/secrets/team_b/token",
+		map[string]string{"value": "team_b-secret"})
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("admin PUT team-b = %d, body %v", resp.StatusCode, body)
+		t.Fatalf("admin PUT team_b = %d, body %v", resp.StatusCode, body)
 	}
 
-	resp, body = alice.do("GET", "/api/v1/secrets/team-b/token", nil)
+	resp, body = alice.do("GET", "/api/v1/secrets/team_b/token", nil)
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("alice GET outside grant = %d, want 403", resp.StatusCode)
 	}
 	msg := msgOf(body)
-	for _, want := range []string{"alice", "read", "/team-b/token", "/team-a"} {
+	for _, want := range []string{"alice", "read", "/team_b/token", "/team_a"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("403 message %q does not mention %q", msg, want)
 		}
@@ -355,21 +355,21 @@ func TestGrantEnforcementOverHTTP(t *testing.T) {
 }
 
 // A listing must be scoped to the caller's grants: asking for `/` as a
-// read-only user on /team-a returns /team-a, not everything.
+// read-only user on /team_a returns /team_a, not everything.
 func TestListingIsScopedToGrants(t *testing.T) {
 	_, ts := newTestServer(t)
 
 	admin := &client{t: t, base: ts.URL}
 	admin.token = admin.login("admin", "correct-horse-battery-staple")
 
-	for _, p := range []string{"team-a/token", "team-b/token", "other/token"} {
+	for _, p := range []string{"team_a/token", "team_b/token", "other/token"} {
 		if resp, body := admin.do("PUT", "/api/v1/secrets/"+p, map[string]string{"value": "v"}); resp.StatusCode != 200 {
 			t.Fatalf("seed %s: %d %v", p, resp.StatusCode, body)
 		}
 	}
 	if resp, body := admin.do("POST", "/api/v1/users", map[string]any{
 		"username": "bob", "password": "a-fine-long-passphrase", "role": "user",
-		"grants": []map[string]any{{"prefix": "/team-a", "can_read": true}},
+		"grants": []map[string]any{{"prefix": "/team_a", "can_read": true}},
 	}); resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create bob: %d %v", resp.StatusCode, body)
 	}
@@ -383,8 +383,8 @@ func TestListingIsScopedToGrants(t *testing.T) {
 		t.Fatalf("list = %d, body %v", resp.StatusCode, body)
 	}
 	paths := listedPaths(body)
-	if len(paths) != 1 || paths[0] != "/team-a/token" {
-		t.Errorf("bob sees %v, want exactly [/team-a/token] — the listing leaked other grants' secrets", paths)
+	if len(paths) != 1 || paths[0] != "/team_a/token" {
+		t.Errorf("bob sees %v, want exactly [/team_a/token] — the listing leaked other grants' secrets", paths)
 	}
 
 	// Admin sees all three.

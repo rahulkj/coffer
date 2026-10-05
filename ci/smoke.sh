@@ -273,8 +273,8 @@ fi
 # confirmation question and the CLI refuses to decide on the caller's
 # behalf. Asserting the create keeps this test about the output format
 # instead of about that rule (which `set --force --json` covers separately).
-JSON_SET="$(printf '%s\n' "$VALUE" | "$K" set services/api/json-demo --json 2>/dev/null || true)"
-assert_contains "set --json emits the stored document" "$JSON_SET" '"path": "/services/api/json-demo"'
+JSON_SET="$(printf '%s\n' "$VALUE" | "$K" set services/api/json_demo --json 2>/dev/null || true)"
+assert_contains "set --json emits the stored document" "$JSON_SET" '"path": "/services/api/json_demo"'
 assert_contains "set --json emits the version" "$JSON_SET" '"version"'
 
 # --json cannot confirm, so an overwrite without --force must be refused
@@ -389,6 +389,131 @@ assert_not_contains "password read must not leak the username into the same fiel
   "$PASS_OUT" "dbadmin"
 
 # ---------------------------------------------------------------------------
+# Generating and rotating
+# ---------------------------------------------------------------------------
+echo "• generating"
+
+# `passgen` with no --store must work with no session, no network and no
+# Coffer. It is the operation you reach for when nothing else works, so a
+# dependency on any of them would be a self-inflicted outage.
+PG_LEN="$(COFFER_SERVER=http://127.0.0.1:1 "$K" passgen | tr -d '\n')"
+assert_eq "passgen works with no server" "${#PG_LEN}" "24"
+PG_LEN2="$(COFFER_SERVER=http://127.0.0.1:1 "$K" passgen | tr -d '\n')"
+if [ "$PG_LEN" != "$PG_LEN2" ]; then ok "passgen returns a different value each call"; else bad "passgen returned the same value twice"; fi
+
+# --length and --alphabet are the flags a system with a fixed field width
+# needs, so both are asserted on the printed bytes rather than on a message.
+PG_HEX="$("$K" passgen --length 64 --alphabet hex | tr -d '\n')"
+assert_eq "passgen --length 64 prints 64 characters" "${#PG_HEX}" "64"
+if printf '%s' "$PG_HEX" | grep -qE '^[0-9a-f]+$'; then ok "passgen --alphabet hex prints only hex"; else bad "passgen --alphabet hex printed [$PG_HEX]"; fi
+
+# A shape the caller cannot use is a usage error, decided before any request.
+assert_exit "passgen --alphabet bogus is a usage error" 2 "$K" passgen --alphabet bogus
+assert_exit "passgen --length 4 is a usage error" 2 "$K" passgen --length 4
+
+# The server-side mint is the default for --store: the value is written and
+# NOT returned, which is the property that makes a minted token something the
+# operator never handles.
+GEN_OUT="$("$K" passgen --store services/tokens/api 2>"$SCRATCH/gen.err")"
+assert_eq "passgen --store writes nothing to stdout" "$GEN_OUT" ""
+assert_contains "passgen --store says the value was withheld" "$(cat "$SCRATCH/gen.err")" "not shown"
+
+TOKEN="$("$K" get services/tokens/api --raw)"
+TOKEN_LEN="${#TOKEN}"
+assert_eq "the generated token is 24 characters" "$TOKEN_LEN" "24"
+if printf '%s' "$TOKEN" | grep -q '{'; then
+  bad "a token with no username was stored as JSON — it should be a bare password"
+else
+  ok "a token with no username is stored as a bare value"
+fi
+# ...and it round-trips through the field form too, so a script that asks for
+# `password` works against both stored shapes.
+assert_eq "--field password answers on a bare password secret" \
+  "$("$K" get services/tokens/api --field password)" "$TOKEN"
+
+# Rotating must replace the value and keep the path and the shape.
+ROT="$("$K" rotate services/tokens/api --force 2>/dev/null; "$K" get services/tokens/api --raw)"
+if [ "$ROT" != "$TOKEN" ]; then ok "rotate replaced the value"; else bad "rotate did not change the value"; fi
+assert_eq "rotate kept the path" \
+  "$("$K" get services/tokens/api --raw | wc -c | tr -d ' ')" "${#ROT}"
+
+# A rotation of something that is not there must not create it.
+assert_exit "rotate of a missing path exits 1" 1 "$K" rotate services/tokens/typo --force
+GET_TYPO="$("$K" get services/tokens/typo 2>&1 || true)"
+assert_contains "the refused rotate created nothing" "$GET_TYPO" "no secret at"
+
+# A certificate rotation re-issues from what is stored, so the CN and the SANs
+# survive — a rotation that changed them would produce a certificate nothing
+# that accepted the old one will accept.
+"$K" certgen --cn 'api.example.com' --dns api.example.com --days 90 \
+  --store services/tls/api >/dev/null 2>&1 || bad "certgen --store failed"
+OLD_SANS="$("$K" get services/tls/api --field cert | openssl x509 -noout -ext subjectAltName 2>/dev/null || echo none)"
+"$K" rotate services/tls/api --force >/dev/null 2>&1 || bad "rotate of a certificate failed"
+NEW_SANS="$("$K" get services/tls/api --field cert | openssl x509 -noout -ext subjectAltName 2>/dev/null || echo none)"
+assert_eq "certificate rotation preserved the SANs" "$NEW_SANS" "$OLD_SANS"
+CERT_SUBJ="$("$K" get services/tls/api --field cert | openssl x509 -noout -subject 2>/dev/null || echo none)"
+assert_contains "certificate rotation preserved the subject" "$CERT_SUBJ" "api.example.com"
+
+# The audit log has to distinguish minting a credential from replacing one:
+# those are different questions with different fixes.
+assert_contains "the audit log records a generate" \
+  "$("$K" audit --limit 40 --json 2>/dev/null || true)" "secret.generate"
+assert_contains "the audit log records a rotation" \
+  "$("$K" audit --limit 40 --json 2>/dev/null || true)" "secret.rotate"
+
+# ---------------------------------------------------------------------------
+# Export and import
+# ---------------------------------------------------------------------------
+echo "• export / import"
+
+# Export is the most dangerous command in the CLI, so the first assertions are
+# about it not happening by accident: no --force and no terminal means a
+# refusal, and the refusal must not emit the document on its way out.
+assert_exit "export without --force is refused" 2 "$K" export
+assert_eq "a refused export writes nothing to stdout" \
+  "$("$K" export 2>/dev/null || true)" ""
+
+# A prefix export is the narrow case, and it must be narrower than the store.
+"$K" set services/tls/exportme --value 'export-fixture-value' >/dev/null 2>&1
+"$K" export services/tls --format json --out "$SCRATCH/scope.json" --force >/dev/null 2>&1 \
+  || bad "prefix export failed"
+SCOPE="$("$K" export services/tls --force 2>/dev/null)"
+assert_contains "the prefix export contains its own secret" "$SCOPE" "services/tls/exportme"
+assert_not_contains "the prefix export excludes other paths" "$SCOPE" "services/api/db/password"
+
+# The export file must be private: it holds every credential in the prefix.
+EXPORT_MODE="$(stat -c '%a' "$SCRATCH/scope.json" 2>/dev/null || stat -f '%Lp' "$SCRATCH/scope.json" 2>/dev/null || echo '?')"
+assert_eq "an exported document is 0600" "$EXPORT_MODE" "600"
+
+# Both encodings, and the round trip through a second document.
+"$K" export --out "$SCRATCH/backup.json" --force >/dev/null 2>&1 || bad "json export failed"
+"$K" export --out "$SCRATCH/backup.yaml" --format yaml --force >/dev/null 2>&1 || bad "yaml export failed"
+assert_contains "the yaml document is yaml" "$(cat "$SCRATCH/backup.yaml")" "secrets:"
+assert_contains "the json document is json" "$(cat "$SCRATCH/backup.json")" '"secrets"'
+
+# A restore is the whole point, so it is asserted end to end: delete a secret,
+# import the document, and get the identical value back.
+BEFORE="$("$K" get services/tls/exportme --raw)"
+"$K" rm services/tls/exportme --force >/dev/null 2>&1
+assert_exit "the secret is gone before the restore" 1 "$K" get services/tls/exportme
+"$K" import --file "$SCRATCH/backup.json" --force >/dev/null 2>&1 || bad "import failed"
+assert_eq "the restored value is identical" "$("$K" get services/tls/exportme --raw)" "$BEFORE"
+
+# --dry-run must answer "what would change" without changing anything.
+"$K" set services/tls/exportme --value 'changed-since-export' --force >/dev/null 2>&1
+DRY="$("$K" import --file "$SCRATCH/backup.json" --dry-run 2>&1)"
+assert_contains "the dry run says nothing was written" "$DRY" "nothing was written"
+assert_eq "the dry run changed nothing" "$("$K" get services/tls/exportme --raw)" "changed-since-export"
+
+# A document is validated in full before any of it is written.
+printf '{"version":99,"secrets":[{"path":"/x","value":"v"}]}' > "$SCRATCH/future.json"
+assert_exit "a document from a newer version is refused" 2 "$K" import --file "$SCRATCH/future.json" --force
+printf '{"version":1,"secrets":[{"path":"/a","value":"1"},{"path":"/a","value":"2"}]}' > "$SCRATCH/dup.json"
+assert_exit "a document with a duplicate path is refused" 2 "$K" import --file "$SCRATCH/dup.json" --force
+printf '{"version":1,"secrets":[{"path":"/team-a","value":"v"}]}' > "$SCRATCH/badpath.json"
+assert_exit "a document with an unusable path is refused" 2 "$K" import --file "$SCRATCH/badpath.json" --force
+
+# ---------------------------------------------------------------------------
 # Path validation
 # ---------------------------------------------------------------------------
 echo "• path validation"
@@ -396,6 +521,12 @@ echo "• path validation"
 # traversal attempt that reaches the server is a 400 someone has to find in
 # the server's log instead of an error in the shell that typed it.
 for bad_path in "../etc/passwd" "a//b" "a/./b" "a/b/"; do
+  assert_exit "get $bad_path is a usage error" 2 "$K" get "$bad_path"
+done
+
+# A segment is letters, digits, . and _. Everything else is refused in the
+# shell rather than round-tripping as a 400 from the server.
+for bad_path in "team-a/thing" "user@example.com" "certs/tls:primary" "a.b/c+d"; do
   assert_exit "get $bad_path is a usage error" 2 "$K" get "$bad_path"
 done
 

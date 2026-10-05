@@ -265,10 +265,15 @@ func yellow(s string) string { return color("33", s) }
 
 // actionColor maps an audit verb to the color it scans for.
 //
-// Only three groups, and they are chosen so that a column of entries read at
-// a glance separates into "something was read", "something changed", and
-// "someone was denied". Denials are red because on an incident timeline the
-// failed attempts are the ones being counted.
+// Only four groups, and they are chosen so that a column of entries read at
+// a glance separates into "something was read", "something changed",
+// "something was minted or replaced", and "someone was denied". Denials are
+// red because on an incident timeline the failed attempts are the ones being
+// counted.
+//
+// Generation and rotation get their own suffix so that the entries answering
+// "when did this credential change" are findable by verb — the answer is in
+// the word, not in the path or the timestamp.
 func actionColor(action, outcome string) string {
 	if outcome == "deny" {
 		return red(action)
@@ -277,6 +282,7 @@ func actionColor(action, outcome string) string {
 	case strings.HasSuffix(action, ".read"), action == "auth.login", action == "auth.logout":
 		return dim(action)
 	case strings.HasSuffix(action, ".write"), strings.HasSuffix(action, ".delete"),
+		strings.HasSuffix(action, ".generate"), strings.HasSuffix(action, ".rotate"),
 		strings.HasPrefix(action, "user."):
 		return yellow(action)
 	default:

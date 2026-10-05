@@ -19,7 +19,7 @@ func TestAuthorizeGrantImplications(t *testing.T) {
 	// Longest-prefix-first, which is the order the store returns and the
 	// order authorize requires — equal-length prefixes may tie in any order.
 	grants := []store.Grant{
-		{Prefix: "/w-only", CanWrite: true},
+		{Prefix: "/w_only", CanWrite: true},
 		{Prefix: "/ro", CanRead: true},
 		{Prefix: "/rw", CanRead: true, CanWrite: true},
 	}
@@ -41,9 +41,9 @@ func TestAuthorizeGrantImplications(t *testing.T) {
 
 		// Write-only grant implies read — you cannot coherently change a
 		// secret you are forbidden to see.
-		{"/w-only/x", ActionRead, true},
-		{"/w-only/x", ActionWrite, true},
-		{"/w-only/x", ActionDelete, true},
+		{"/w_only/x", ActionRead, true},
+		{"/w_only/x", ActionWrite, true},
+		{"/w_only/x", ActionDelete, true},
 
 		// Outside every grant.
 		{"/other/x", ActionRead, false},
@@ -83,17 +83,17 @@ func TestAuthorizeRefusesDisabledAndAnonymous(t *testing.T) {
 }
 
 // Matching is segment-aware. The whole reason paths.Match exists rather than
-// strings.HasPrefix is that a grant on /team-a must not reach /team-ab.
+// strings.HasPrefix is that a grant on /team_a must not reach /team_ab.
 func TestAuthorizeIsSegmentAware(t *testing.T) {
-	grants := []store.Grant{{Prefix: "/team-a", CanRead: true, CanWrite: true}}
+	grants := []store.Grant{{Prefix: "/team_a", CanRead: true, CanWrite: true}}
 
-	if got := authorize(user(), grants, ActionRead, "/team-ab/secrets"); got.Allowed {
-		t.Errorf("/team-ab reached through a /team-a grant: %s", got.Reason)
+	if got := authorize(user(), grants, ActionRead, "/team_ab/secrets"); got.Allowed {
+		t.Errorf("/team_ab reached through a /team_a grant: %s", got.Reason)
 	}
-	if got := authorize(user(), grants, ActionRead, "/team-a/service"); !got.Allowed {
-		t.Errorf("/team-a/service denied by its own grant: %s", got.Reason)
+	if got := authorize(user(), grants, ActionRead, "/team_a/service"); !got.Allowed {
+		t.Errorf("/team_a/service denied by its own grant: %s", got.Reason)
 	}
-	if got := authorize(user(), grants, ActionRead, "/team-a"); !got.Allowed {
+	if got := authorize(user(), grants, ActionRead, "/team_a"); !got.Allowed {
 		t.Errorf("the granted prefix itself denied: %s", got.Reason)
 	}
 }
@@ -156,13 +156,13 @@ func TestListablePrefixes(t *testing.T) {
 	// A user sees only the prefixes they can read. Write-only grants are
 	// excluded: listing reveals existence, which is a read.
 	grants := []store.Grant{
-		{Prefix: "/team-a", CanRead: true},
-		{Prefix: "/team-b", CanWrite: true},
-		{Prefix: "/team-c", CanRead: true, CanWrite: true},
-		{Prefix: "/team-d"}, // no permissions at all
+		{Prefix: "/team_a", CanRead: true},
+		{Prefix: "/team_b", CanWrite: true},
+		{Prefix: "/team_c", CanRead: true, CanWrite: true},
+		{Prefix: "/team_d"}, // no permissions at all
 	}
 	got := listablePrefixes(user(), grants)
-	want := []string{"/team-a", "/team-c"}
+	want := []string{"/team_a", "/team_c"}
 	if len(got) != len(want) {
 		t.Fatalf("listable = %v, want %v", got, want)
 	}

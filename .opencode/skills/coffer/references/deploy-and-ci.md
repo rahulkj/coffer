@@ -20,6 +20,41 @@ authenticated session you hand it from `DOCKER_CONFIG`. To verify a pushed
 image, export with `buildx --output type=local` and let BuildKit read the
 files; the runner never pulls.
 
+## Releasing
+
+Pushing a **`v*` tag** fires the `release` job. It needs `build`, and only
+`build` — it does not wait on `image` or `deploy`, because a Harbor hiccup
+must not withhold a CLI release that has nothing to do with a registry.
+
+The `tags: ["v*"]` trigger filter is **load-bearing**. `on.push.branches` and
+`on.push.tags` are alternatives, not a union: with only `branches`, a tag
+matches nothing at all and the release silently never publishes. That failure
+looks exactly like a working pipeline until someone goes looking for a release
+that was never made.
+
+`ci/release` writes the tarballs, and does it **reproducibly** — fixed
+timestamp, fixed numeric ownership, fixed member order, USTAR, pinned gzip
+level, and `-trimpath -buildvcs=false`. That is what makes the `sha256` in
+`Formula/coffer.rb` a fact rather than a hope: `make dist` on any machine
+produces the bytes CI produced. Without it, a `tar` loop embeds mtimes and
+ownership and the two can never agree.
+
+The only input reproducibility cannot absorb is the **Go patch version**. The
+formula therefore downloads the published tarball rather than building from
+source, and a mismatch surfaces as Homebrew refusing to install — loud, and
+the correct failure.
+
+The verify step executes only the runner's **native** binary and uses `file`
+for the other three: running a foreign binary needs binfmt, and `file` reads
+the header without executing. The `file` patterns are `grep -E` alternations
+(`x86[-_]64`) because macOS says `x86_64` for Mach-O and `x86-64` for ELF — a
+literal pattern passes on one host and fails in CI about an architecture
+nobody changed.
+
+`mkdir -p dist` runs **before** the `go run … | tee dist/digests.txt`
+pipeline: `tee` opens its output file as the pipeline starts, which is before
+`go run` has finished compiling and created the directory.
+
 ## Variable and secret surface
 
 Actions variables (non-secret): `HARBOR_REGISTRY_URL`, `HARBOR_PROJECT`,

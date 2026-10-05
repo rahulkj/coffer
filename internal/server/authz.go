@@ -132,7 +132,7 @@ func authorize(user *store.User, grants []store.Grant, action Action, path strin
 		}
 	}
 	// Naming the action matters as much as naming the path: "no grant
-	// covers /team-b/token" leaves open whether reading or writing was
+	// covers /team_b/token" leaves open whether reading or writing was
 	// refused, and they call for different fixes.
 	return Access{
 		Allowed: false,
@@ -178,7 +178,7 @@ func grantReason(action Action, g store.Grant) string {
 // never "everything, then filter in the handler".
 //
 // Returning the intersection matters: a user with a grant only on
-// `/team-a` who asks for `/` must see `/team-a`, not everything. The
+// `/team_a` who asks for `/` must see `/team_a`, not everything. The
 // caller intersects the results of this with the requested prefix.
 func listablePrefixes(user *store.User, grants []store.Grant) []string {
 	if user == nil {

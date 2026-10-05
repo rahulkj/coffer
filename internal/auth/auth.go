@@ -13,6 +13,8 @@ import (
 	"strings"
 
 	"golang.org/x/crypto/argon2"
+
+	"github.com/rahulkj/coffer/internal/rng"
 )
 
 // Argon2id parameters.
@@ -400,22 +402,20 @@ func HashToken(token string) string {
 
 // GeneratePassword returns a random password for the bootstrap admin, for
 // operators who would otherwise pick something weak on the one boot that
-// matters. Human-readable alphabet without ambiguous characters, because it
-// is read off a screen and typed once.
+// matters.
+//
+// It is a named convenience over rng.Password rather than a second
+// implementation. The bootstrap credential and every credential minted by
+// `keyring passgen` or the generate endpoint should come from one place, so
+// "what does a generated password look like in this system" has one answer
+// instead of two that have to be kept in step.
+//
+// The parameters are stated rather than inherited from the package defaults
+// on purpose: this is the one credential that is printed to a log and exists
+// nowhere else, so a change to a default should not silently change it.
 func GeneratePassword() (string, error) {
-	const alphabet = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789-_"
-	const length = 24
-	out := make([]byte, length)
-	buf := make([]byte, length)
-	if _, err := rand.Read(buf); err != nil {
-		return "", err
-	}
-	for i, b := range buf {
-		out[i] = alphabet[int(b)%len(alphabet)]
-	}
-	// Modulo bias over a 62-character alphabet with a 256-byte draw is under
-	// 0.15% per position, which is irrelevant for a 24-character random
-	// password. It is left as-is rather than pulling in big.Int for a value
-	// that does not move.
-	return string(out), nil
+	return rng.Password(rng.Options{
+		Length:   24,
+		Alphabet: rng.AlphabetReadable,
+	})
 }

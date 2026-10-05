@@ -13,8 +13,8 @@ on itself, the ones that were broken before, and where the lies are —
 
 | File | What is in it |
 | --- | --- |
-| `references/data-plane.md` | Envelope encryption, AAD, rotate/rewrap, one-store-two-dialects rules, authz prefix model |
-| `references/deploy-and-ci.md` | Dockerfile scratch-image cross-compile, REPLICAS, vm+pi renders, image verify (no daemon pull!), envvars, manifests repo, GitHub secrets |
+| `references/data-plane.md` | Envelope encryption, AAD, rotate/rewrap, one-store-two-dialects rules, authz prefix model, the segment alphabet, server-side minting, why there is no bulk endpoint |
+| `references/deploy-and-ci.md` | Dockerfile scratch-image cross-compile, REPLICAS, vm+pi renders, image verify (no daemon pull!), envvars, manifests repo, GitHub secrets, the release pipeline |
 
 ## What Coffer is
 
@@ -32,11 +32,20 @@ internal/cli/    command tree, config, HTTP client, rendering   (see keyring ski
 internal/crypto/ envelope encryption — only place plaintext exists
 internal/paths/  path validation, prefix matching
 internal/auth/   Argon2id, password policy (no composition rules), tokens as sha256
+internal/rng/    the CSPRNG draws behind generated credentials
 internal/store/  one SQL layer for Postgres AND SQLite
 internal/server/ routes, handlers, bootstrap, authz
 ci/              smoke, validate-manifest, build-deploy, setup-gh-secrets
+ci/release/      the reproducible release packer
+Formula/         the Homebrew formula
 k8s/             the manifest template
 ```
+
+`internal/rng` exists so both binaries can mint a password without importing
+each other's machinery: `cofferd` links `internal/auth` anyway for Argon2id,
+`keyring` must not pull the system's one KDF into a client binary to draw
+bytes from `crypto/rand`. One `Password`, so there is one definition of what a
+generated password looks like.
 
 ## Running + checking it
 
@@ -67,6 +76,13 @@ assertion-failing smoke test is your code bug, not infrastructure — check the
 - **pathGuard lives outside ServeMux.** ServeMux 307-redirects unclean
   paths (`//`, `/a/./b`, trailing `/`) and that would leak an ACL path to a
   redirect. Anything that wraps the mux must stay out there.
+- **A path segment is letters, digits, `.` and `_`.** `-`, `@`, `+`, `:` were
+  removed so a grant's `<prefix>:<modes>` is unambiguous. Keep
+  `paths.AllowedByte` as the answer for every new caller.
+- **Never add a bulk endpoint.** `export`/`import` are N ordinary
+  grant-checked, audited writes on purpose.
+- **`POST /api/v1/secrets/generate` takes its path in the body** so no path
+  becomes unreachable behind a more specific route.
 - **One SQL layer over two dialects.** Queries are written once with `?`,
   rewritten by `rebind` with quote/dollar-quoting awareness. Do NOT use
   `$N` inline or `INSERT OR IGNORE`, `RETURNING` with different syntax.

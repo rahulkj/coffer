@@ -57,6 +57,7 @@ var commands = []command{
 		"keyring set services/api/db/password --file ./pwd.txt",
 		"keyring set /prod/database --username app --password 'db-pass'",
 		"keyring set /prod/database -u app -p 'db-pass'",
+		"keyring set /tokens/api --generate --length 64   # generate the value instead of typing it",
 		"keyring set /prod/db_url --value 'postgres://user:pass@host:5432/db'",
 		"keyring set /prod/tls --field cert=cert.pem --field key=key.pem --field ca=ca.pem",
 		"keyring set /prod/tls -f cert=cert.pem -f key=key.pem",
@@ -76,9 +77,37 @@ var commands = []command{
 		"keyring ls / -l",
 	}},
 
+	{"passgen", "generate a password or a token", cmdPassgen, false, []string{
+		"keyring passgen                                    # offline: print a password",
+		"keyring passgen --length 64 --alphabet hex        # 64 hex characters, no server needed",
+		"keyring passgen --store /tokens/api                # the SERVER mints it; it is never sent or shown",
+		"keyring passgen --store /tokens/api --show         # ...and print it once",
+		"keyring passgen --store /prod/db --username app    # stored as a username+password bundle",
+		"keyring passgen --store /tokens/api --local        # generated here, sent as a PUT",
+	}},
+	{"rotate", "replace the value at an existing path", cmdRotate, false, []string{
+		"keyring rotate /tokens/api --show                  # new password, same path",
+		"keyring rotate /tokens/api --length 64",
+		"keyring rotate /prod/db --show                     # rotates the password, keeps the username",
+		"keyring rotate /prod/tls/wildcard                  # re-issues the stored certificate, params and all",
+		"keyring rotate /prod/tls/wildcard --days 90        # ...with a different validity period",
+		"keyring rotate /prod/tls/leaf --ca-path /prod/tls/ca   # re-sign with a CA held in Coffer",
+	}},
+
+	{"export", "write every secret you can read to one document", cmdExport, false, []string{
+		"keyring export --out backup.json --force          # a backup: 0600, plaintext",
+		"keyring export --prefix /team_a --format yaml --out team_a.yaml --force",
+		"keyring export --force > all-secrets.json          # stdout, for a pipe",
+	}},
+	{"import", "write a document's secrets into the store", cmdImport, false, []string{
+		"keyring import --file backup.json --dry-run        # what would change",
+		"keyring import --file backup.json --force          # a restore",
+		"cat backup.yaml | keyring import --format yaml --force",
+	}},
+
 	{"users", "list, create, inspect and remove users", cmdUsers, true, []string{
-		"keyring users create bob --role user --password 'initial-pass' --grant /team-b:read,write",
-		"keyring users grant bob --grant /team-b:read",
+		"keyring users create bob --role user --password 'initial-pass' --grant /team_b:read,write",
+		"keyring users grant bob --grant /team_b:read",
 		"keyring users update bob --new-password 'new-pass'",
 		"keyring users delete bob --force",
 	}},
@@ -94,6 +123,7 @@ var commands = []command{
 		"keyring certgen --cn *.example.com --dns *.example.com --dns example.com --days 365 --store /prod/tls/wildcard",
 		"keyring certgen --cn api.example.com --dns api.example.com --ip 10.0.0.1 --out-cert cert.pem --out-key key.pem",
 		"keyring certgen --cn *.example.com --ca-cert ca.pem --ca-key ca.key --store /prod/tls/leaf",
+		"keyring certgen --cn *.example.com --ca-path /prod/tls/ca --store /prod/tls/leaf   # CA read from Coffer",
 	}},
 }
 
@@ -259,7 +289,7 @@ func printCommands(keep func(command) bool) {
 
 func isSession(name string) bool {
 	switch name {
-	case "login", "logout", "whoami", "status", "keygen":
+	case "login", "logout", "whoami", "status", "keygen", "passgen":
 		return true
 	}
 	return false
@@ -267,7 +297,7 @@ func isSession(name string) bool {
 
 func isSecret(name string) bool {
 	switch name {
-	case "set", "get", "rm", "ls", "certgen":
+	case "set", "get", "rm", "ls", "certgen", "rotate", "export", "import":
 		return true
 	}
 	return false

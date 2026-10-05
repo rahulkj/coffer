@@ -76,13 +76,13 @@ Sub-command flags:
   grant:   the same --grant flag, repeatable; the set given replaces the old one
 
 Grant syntax is <prefix>:<modes> where modes is any of read, write, or both:
-  --grant /team-a:read           read-only on /team-a
-  --grant /team-a:read,write     full access on /team-a
+  --grant /team_a:read           read-only on /team_a
+  --grant /team_a:read,write     full access on /team_a
   --grant /:read,write           everything (administrators already have this)
 
 Examples:
-  keyring users create bob --role user --password 'initial-pass' --grant /team-b:read,write
-  keyring users grant bob --grant /team-b:read
+  keyring users create bob --role user --password 'initial-pass' --grant /team_b:read,write
+  keyring users grant bob --grant /team_b:read
   keyring users update bob --new-password 'new-pass'
   keyring users delete bob --force
 
@@ -371,7 +371,7 @@ func usersDelete(fs *flag.FlagSet, args []string) error {
 //
 // Separate from update because grant management is the operation done most
 // often and the one whose syntax is least flag-shaped: `keyring users grant
-// alice /team-a:read,write` reads as a sentence, while the equivalent through
+// alice /team_a:read,write` reads as a sentence, while the equivalent through
 // update needs the username twice.
 func usersGrant(fs *flag.FlagSet, args []string) error {
 	if err := parseFlags(fs, args); err != nil {
