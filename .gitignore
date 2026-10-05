@@ -1,15 +1,13 @@
 # -----------------------------------------------------------------------
 # Environment files
 # -----------------------------------------------------------------------
-# .envrc is where the REAL values live — the Harbor password, the deploy
-# token, the database URL. .envrc.example holds the placeholders and is
-# tracked. .envrc itself is NOT tracked: it holds live credentials, and a
-# file that lives in git history is a file that has to be rotated out of it.
-# Prefer `keyring get` over literals (see examples/envrc-via-coffer/).
+# .envrc.example holds placeholders and is tracked. .envrc is tracked too, but
+# every secret in it is a `keyring get` pointer rather than a literal, so there
+# is nothing in it worth rotating if it leaks. Real values live only on the
+# server. See examples/envrc-via-coffer/.
 .env
 .env.*
 !.envrc.example
-.envrc
 
 # Per-machine Harbor config. Written by `make harbor-login` (docker login
 # with a config dir instead of the user's ~/.docker), and it holds a
