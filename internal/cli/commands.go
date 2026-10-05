@@ -29,23 +29,72 @@ type command struct {
 	// and pretending otherwise would leave a real gap the moment someone
 	// sets COFFER_TOKEN by hand.
 	admin bool
+	// examples are shown when the command's own --help is requested, so a
+	// person who types `keyring set -h` sees how to use `set` without
+	// having to scroll through every command's examples at the top level.
+	examples []string
 }
 
 var commands = []command{
-	{"login", "authenticate and store a session", cmdLogin, false},
-	{"logout", "revoke the stored session", cmdLogout, false},
-	{"whoami", "who am I, and what am I granted", cmdWhoami, false},
-	{"status", "server health and this client's configuration", cmdStatus, false},
+	{"login", "authenticate and store a session", cmdLogin, false, []string{
+		"keyring login --server https://coffer.internal --user alice",
+		"keyring login -s https://coffer.internal -u alice -p 'secret'",
+	}},
+	{"logout", "revoke the stored session", cmdLogout, false, []string{
+		"keyring logout",
+		"keyring logout --keep-server",
+	}},
+	{"whoami", "who am I, and what am I granted", cmdWhoami, false, []string{
+		"keyring whoami",
+	}},
+	{"status", "server health and this client's configuration", cmdStatus, false, []string{
+		"keyring status",
+	}},
 
-	{"set", "save a secret at a path", cmdSet, false},
-	{"get", "fetch a secret by path", cmdGet, false},
-	{"rm", "delete a secret by path", cmdRm, false},
-	{"ls", "list the secrets you can see", cmdLs, false},
+	{"set", "save a secret at a path", cmdSet, false, []string{
+		"keyring set services/api/db/password            # reads stdin",
+		"keyring set services/api/db/password --value 'my-secret'",
+		"keyring set services/api/db/password --file ./pwd.txt",
+		"keyring set /prod/database --username app --password 'db-pass'",
+		"keyring set /prod/database -u app -p 'db-pass'",
+		"keyring set /prod/db_url --value 'postgres://user:pass@host:5432/db'",
+		"keyring set /prod/tls --field cert=cert.pem --field key=key.pem --field ca=ca.pem",
+		"keyring set /prod/tls -f cert=cert.pem -f key=key.pem",
+	}},
+	{"get", "fetch a secret by path", cmdGet, false, []string{
+		"keyring get services/api/db/password --raw | psql ...",
+		"keyring get /prod/database --field password",
+		"keyring get /prod/database -f password",
+		"keyring get /prod/tls --field cert",
+	}},
+	{"rm", "delete a secret by path", cmdRm, false, []string{
+		"keyring rm /prod/tls --force",
+		"keyring rm /prod/tls -y",
+	}},
+	{"ls", "list the secrets you can see", cmdLs, false, []string{
+		"keyring ls /services --recursive",
+		"keyring ls / -l",
+	}},
 
-	{"users", "list, create, inspect and remove users", cmdUsers, true},
-	{"audit", "the access log: who did what, to which path", cmdAudit, true},
-	{"keygen", "generate a master encryption key", cmdKeygen, false},
-	{"certgen", "generate a self-signed certificate", cmdCertgen, false},
+	{"users", "list, create, inspect and remove users", cmdUsers, true, []string{
+		"keyring users create bob --role user --password 'initial-pass' --grant /team-b:read,write",
+		"keyring users grant bob --grant /team-b:read",
+		"keyring users update bob --new-password 'new-pass'",
+		"keyring users delete bob --force",
+	}},
+	{"audit", "the access log: who did what, to which path", cmdAudit, true, []string{
+		`keyring audit --limit 50 --json | jq '.entries[] | select(.outcome=="deny")'`,
+		"keyring audit -a alice -d -l 20",
+	}},
+	{"keygen", "generate a master encryption key", cmdKeygen, false, []string{
+		"keyring keygen --env",
+		"keyring keygen -e",
+	}},
+	{"certgen", "generate a self-signed certificate", cmdCertgen, false, []string{
+		"keyring certgen --cn *.example.com --dns *.example.com --dns example.com --days 365 --store /prod/tls/wildcard",
+		"keyring certgen --cn api.example.com --dns api.example.com --ip 10.0.0.1 --out-cert cert.pem --out-key key.pem",
+		"keyring certgen --cn *.example.com --ca-cert ca.pem --ca-key ca.key --store /prod/tls/leaf",
+	}},
 }
 
 // Run executes keyring and returns the process exit code.
@@ -105,6 +154,12 @@ func Run(args []string) int {
 		fs.Usage = func() {
 			fmt.Fprintf(os.Stderr, "Usage: keyring %s [flags]\n\n  %s\n\nFlags:\n", c.name, c.summary)
 			fs.PrintDefaults()
+			if len(c.examples) > 0 {
+				fmt.Fprintf(os.Stderr, "\n%s:\n", bold("Examples"))
+				for _, ex := range c.examples {
+					fmt.Fprintf(os.Stderr, "  %s\n", ex)
+				}
+			}
 		}
 		// The command parses its own flags, AFTER defining them. Parsing
 		// here instead would be a bug that only shows up on the second
@@ -125,6 +180,7 @@ func Run(args []string) int {
 			return 0
 		case isUsageError(err):
 			fmt.Fprintf(os.Stderr, "%s %v\n", red("error:"), err)
+			fs.Usage()
 			return 2
 		default:
 			fmt.Fprintf(os.Stderr, "%s %v\n", red("error:"), err)
@@ -188,42 +244,7 @@ func usage() {
 	fmt.Println("  COFFER_INSECURE=1  skip TLS verification (lab/self-signed only)")
 	fmt.Println("  NO_COLOR=1       same as --no-color")
 	fmt.Println()
-	fmt.Println(bold("Examples:"))
-	fmt.Println("  keyring login --server https://coffer.internal --user alice")
-	fmt.Println("  keyring login -s https://coffer.internal -u alice -p 'secret'")
-	fmt.Println()
-	fmt.Println("  keyring set services/api/db/password            # reads stdin")
-	fmt.Println("  keyring set services/api/db/password --value 'my-secret'")
-	fmt.Println("  keyring set services/api/db/password --file ./pwd.txt")
-	fmt.Println("  keyring set /prod/database --username app --password 'db-pass'")
-	fmt.Println("  keyring set /prod/database -u app -p 'db-pass'")
-	fmt.Println("  keyring set /prod/db_url --value 'postgres://user:pass@host:5432/db'")
-	fmt.Println("  keyring set /prod/tls --field cert=cert.pem --field key=key.pem --field ca=ca.pem")
-	fmt.Println("  keyring set /prod/tls -f cert=cert.pem -f key=key.pem")
-	fmt.Println()
-	fmt.Println("  keyring get services/api/db/password --raw | psql ...")
-	fmt.Println("  keyring get /prod/database --field password")
-	fmt.Println("  keyring get /prod/database -f password")
-	fmt.Println("  keyring get /prod/tls --field cert")
-	fmt.Println()
-	fmt.Println("  keyring ls /services --recursive")
-	fmt.Println("  keyring ls / -l")
-	fmt.Println("  keyring rm /prod/tls --force")
-	fmt.Println("  keyring rm /prod/tls -y")
-	fmt.Println()
-	fmt.Println("  keyring certgen --cn *.example.com --dns *.example.com --dns example.com --days 365 --store /prod/tls/wildcard")
-	fmt.Println("  keyring certgen --cn api.example.com --dns api.example.com --ip 10.0.0.1 --out-cert cert.pem --out-key key.pem")
-	fmt.Println("  keyring certgen --cn *.example.com --ca-cert ca.pem --ca-key ca.key --store /prod/tls/leaf")
-	fmt.Println()
-	fmt.Println("  keyring keygen --env")
-	fmt.Println("  keyring keygen -e")
-	fmt.Println("  keyring audit --limit 50 --json | jq '.entries[] | select(.outcome==\"deny\")'")
-	fmt.Println("  keyring audit -a alice -d -l 20")
-	fmt.Println()
-	fmt.Println("  keyring users create bob --role user --password 'initial-pass' --grant /team-b:read,write")
-	fmt.Println("  keyring users grant bob --grant /team-b:read")
-	fmt.Println("  keyring users update bob --new-password 'new-pass'")
-	fmt.Println("  keyring users delete bob --force")
+	fmt.Println(dim("Run `keyring <command> --help` for command-specific examples."))
 	fmt.Println()
 	fmt.Println(dim("Config: " + configPath()))
 }

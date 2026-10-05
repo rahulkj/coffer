@@ -80,6 +80,12 @@ Grant syntax is <prefix>:<modes> where modes is any of read, write, or both:
   --grant /team-a:read,write     full access on /team-a
   --grant /:read,write           everything (administrators already have this)
 
+Examples:
+  keyring users create bob --role user --password 'initial-pass' --grant /team-b:read,write
+  keyring users grant bob --grant /team-b:read
+  keyring users update bob --new-password 'new-pass'
+  keyring users delete bob --force
+
 `)
 }
 
