@@ -410,52 +410,63 @@ jobs:
           check linux  arm64 "aarch64"
           check linux  amd64 "x86[-_]64"
 
+      # The body is built with printf '%s\n' and single-quoted format strings
+      # rather than a block of `echo` lines.
+      #
+      # Markdown inline code is backticks, and a backtick inside a
+      # double-quoted bash string is a COMMAND SUBSTITUTION — the shell does
+      # not treat it as punctuation. An `echo "the \`keyring\` binary"` line
+      # therefore tries to run `keyring`, and a block of several of them fails
+      # with "unexpected EOF while looking for matching ``" — which names
+      # neither markdown nor the step that caused it. printf with single quotes
+      # has no such ambiguity, and the whole body is assembled as data.
       - name: Publish the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # spelt out rather than assembled from other variables, so the
+          # download link in the notes is readable in the rendered workflow
+          # and cannot break if one of the pieces is renamed.
+          releases: https://github.com/${{ github.repository }}/releases/download
         run: |
           set -euo pipefail
-          # --generate-notes, so the release body is written from the
-          # commits. The artifact table is prepended because that is the part
-          # somebody actually needs at the top: which file to download and
-          # what it should hash to.
+          NOTES="$RUNNER_TEMP/release-notes.md"
+
+          printf '%s\n' '## Downloads' '' > "$NOTES"
+          printf '%s\n' '| Platform | Artifact | sha256 |' '|---|---|---|' >> "$NOTES"
+          while read -r digest name; do
+            case "$name" in
+              *darwin_arm64*) label='macOS (Apple silicon)' ;;
+              *darwin_amd64*) label='macOS (Intel)' ;;
+              *linux_arm64*)  label='Linux (arm64)' ;;
+              *linux_amd64*)  label='Linux (x86-64)' ;;
+              *)              label="$name" ;;
+            esac
+            printf '| %s | [%s](%s/%s/%s) | `%s` |\n' \
+              "$label" "$name" "$releases" "$GITHUB_REF_NAME" "$name" "$digest" >> "$NOTES"
+          done < dist/digests.txt
+
           {
-            echo "## Downloads"
-            echo
-            echo "| Platform | Artifact | sha256 |"
-            echo "|---|---|---|"
-            while read -r digest name; do
-              file "$name"
-              case "$name" in
-                *darwin_arm64*)  label="macOS (Apple silicon)" ;;
-                *darwin_amd64*)  label="macOS (Intel)" ;;
-                *linux_arm64*)   label="Linux (arm64)" ;;
-                *linux_amd64*)   label="Linux (x86-64)" ;;
-                *)               label="$name" ;;
-              esac
-              echo "| $label | [\`$name\`]($releases/$GITHUB_REF_NAME/$name) | \`$digest\` |"
-            done < dist/digests.txt
-            echo
-            echo "Verify after downloading:"
-            echo
-            echo '```sh'
-            echo "sha256sum -c SHA256SUMS   # or: shasum -a 256 -c SHA256SUMS"
-            echo "```"
-            echo
-            echo "Install with Homebrew:"
-            echo
-            echo '```sh'
-            echo "brew install --formula https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_REF_NAME/Formula/coffer.rb"
-            echo "```"
-            echo
-            echo "Or download \`keyring\` from a row above and put it on your PATH."
-            echo
-            echo "---"
-            echo
-          } > "$RUNNER_TEMP/release-notes.md"
+            printf '%s\n' ''
+            printf '%s\n' 'Verify after downloading:'
+            printf '%s\n' ''
+            printf '%s\n' '```sh'
+            printf '%s\n' 'sha256sum -c SHA256SUMS   # or: shasum -a 256 -c SHA256SUMS'
+            printf '%s\n' '```'
+            printf '%s\n' ''
+            printf '%s\n' 'Install with Homebrew:'
+            printf '%s\n' ''
+            printf '%s\n' '```sh'
+            printf 'brew install --formula https://raw.githubusercontent.com/%s/%s/Formula/coffer.rb\n' \
+              "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"
+            printf '%s\n' '```'
+            printf '%s\n' ''
+            printf '%s\n' 'Or download `keyring` from a row above and put it on your PATH.'
+            printf '%s\n' ''
+          } >> "$NOTES"
+
           gh release create "$GITHUB_REF_NAME" \
             --title "coffer $GITHUB_REF_NAME" \
-            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            --notes-file "$NOTES" \
             dist/*.tar.gz dist/SHA256SUMS
 
   # ---------------------------------------------------------------------
