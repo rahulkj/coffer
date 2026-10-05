@@ -15,7 +15,7 @@ hidden logging.
 | Exit codes | 0 ok / 1 refused / 2 usage — never a bare 403 |
 | Secret sources in `set` | exactly one of stdin, `--value`, `--file`, `--field...`, `--generate`, `--username/--password`, `--password` |
 | Writes are confirmed | overwrites and deletes need `--force`, otherwise refuse when not a TTY |
-| Config paths | `~/.config/coffer/config.json`, 0600 |
+| Config paths | `$HOME/.coffer/config.json`, 0600 in a 0700 directory |
 | Env wins over config | `COFFER_SERVER`/`COFFER_TOKEN`/`COFFER_USERNAME`/`COFFER_PASSWORD` always win |
 
 ## Paths
@@ -257,5 +257,13 @@ this project keeps.
 
 ## The config file: why it's never a version problem
 
-It holds one token. `COFFER_JSON=1`, `NO_COLOR=1`, `COFFER_CONFIG=/etc/...`
-handle override; `--config` is not a flag on purpose — env wins.
+It holds one token, at `$HOME/.coffer/config.json` — a dotfile, not the
+platform config directory, so the path is one string on every OS. `~/.config`
+on Linux and `~/Library/Application Support` on macOS meant the same command
+described a different file on every machine, which is the wrong property for
+the file a person has to go and find when a login has not worked.
+
+It was at the old path before v1.0.0, and the old path is still **read** as a
+fallback so an upgrade does not silently log anybody out. Writes go only to
+the new one. `COFFER_JSON=1`, `NO_COLOR=1`, `COFFER_CONFIG=/etc/...` handle
+override; `--config` is not a flag on purpose — env wins.

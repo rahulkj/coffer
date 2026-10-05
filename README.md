@@ -624,9 +624,27 @@ that treats "bad argument" and "permission denied" differently checks which.
 
 ### Configuration
 
-Stored at `$XDG_CONFIG_HOME/coffer/config.json`
-(`~/.config/coffer/config.json`, or `~/Library/Application Support/coffer/`
-on macOS) — directory `0700`, file `0600`, because it holds a bearer token.
+Stored at **`$HOME/.coffer/config.json`** — directory `0700`, file `0600`,
+because it holds a bearer token. Set `COFFER_CONFIG` to put it elsewhere; env
+always wins, and there is deliberately no `--config` flag.
+
+A dotfile in the home directory rather than the platform config directory,
+which is one path on every OS. The platform directory is `~/.config` on Linux
+and `~/Library/Application Support` on macOS, so the same command and the same
+docs would describe a different file on every machine — the wrong property for
+the file you have to go and find when a login has not worked. The home
+directory is also where the credentials you already have live (`.aws/`,
+`.ssh/`, `.netrc`, `.docker/config.json`), so Coffer is discoverable and backs
+up with the rest of them.
+
+`keyring status` prints the resolved path, which is the quickest answer to
+"why is it not signing in".
+
+> **Upgrading from a build before v1.0.0?** The config was at
+> `$XDG_CONFIG_HOME/coffer/config.json` (`~/Library/Application Support/coffer/`
+> on macOS). That file is still **read** when the new one is absent, so an
+> upgrade does not log you out — but nothing writes there any more. `keyring
+> login` once, and the token moves to `~/.coffer/config.json`.
 
 The CLI **never prompts when stdin is not a terminal.** A script that hangs
 waiting for a password is worse than one that fails with a message naming

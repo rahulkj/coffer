@@ -420,7 +420,14 @@ func TestFullLifecycle(t *testing.T) {
 		t.Fatalf("stat config: %v", err)
 	}
 	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Errorf("config mode = %o, want 600 — it holds a bearer token", perm)
+		t.Errorf("config mode = %o, want 600 — it holds a live token", perm)
+	}
+	dirInfo, err := os.Stat(filepath.Dir(e.cfg))
+	if err != nil {
+		t.Fatalf("stat config dir: %v", err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+		t.Errorf("config dir mode = %o, want 700", perm)
 	}
 
 	// Write from stdin, exactly as a pipe does.

@@ -49,21 +49,65 @@ func envOr(key, fallback string) string {
 // configPath resolves where the config lives.
 //
 // COFFER_CONFIG wins so that tests and multi-profile shells can point at a
-// scratch file without touching the real one. Otherwise it is the standard
-// per-user config directory, which is why the path is derived rather than
-// hardcoded to $HOME — XDG_CONFIG_HOME and macOS's Library layout both put it
-// somewhere else, and a CLI that ignores that writes to a surprising place.
+// scratch file without touching the real one.
+//
+// Otherwise it is `$HOME/.coffer/config.json` — a dotfile in the home
+// directory, not the platform config directory.
+//
+// # Why not os.UserConfigDir
+//
+// It is the more conventional choice, and it was the previous one. It was
+// wrong for this particular file for two reasons.
+//
+// The first is that it is not one path. `os.UserConfigDir` returns
+// `~/.config` on Linux and `~/Library/Application Support` on macOS, so the
+// same command, the same config and the same docs describe a different file
+// on every machine. A dotfile is the same string everywhere, which matters for
+// something a person has to find when a login has not worked — and for
+// support, where "what does `keyring status` print" is the first question and
+// the path in it is usually the answer.
+//
+// The second is that this file holds a bearer token, and the home directory is
+// where a person already looks for their credentials: `.aws/credentials`,
+// `.ssh/`, `.netrc`, `.docker/config.json`. Coffer being one more dotfile
+// there is a feature — it is discoverable, it is backed up with the rest of
+// the operator's credentials, and it does not need a second location to
+// remember. macOS's Application Support directory is neither discoverable nor
+// in the set people sync.
+//
+// The directory is created 0700 and the file 0600 either way; see saveConfig,
+// which is where that is enforced.
 func configPath() string {
 	if p := os.Getenv("COFFER_CONFIG"); p != "" {
 		return p
 	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		// Last resort rather than a failure: the caller still has every
+		// COFFER_* override available, and refusing to run at all because $HOME
+		// is unset would break container use, where nothing is persisted
+		// anyway. `.config` is the fallback because it is the least surprising
+		// relative path, and the error it eventually produces names the
+		// variable to set.
+		return filepath.Join(".coffer", "config.json")
+	}
+	return filepath.Join(home, ".coffer", "config.json")
+}
+
+// legacyConfigPath is where the config lived before it moved to $HOME.
+//
+// Kept as a read-only fallback, and that is the whole of its job. Someone
+// upgrading an existing install has a token in this file, and a path change
+// that does not look here leaves them logged out with a server URL they no
+// longer have — which is a bad first impression of a tool whose entire
+// subject is not losing credentials. So: read from here when the new path is
+// absent, write only to the new one.
+//
+// Removed once no released version writes it.
+func legacyConfigPath() string {
 	dir, err := os.UserConfigDir()
 	if err != nil {
-		// Last resort rather than a failure: the caller still has every
-		// COFFER_* override available, and refusing to run at all because
-		// $HOME is unset would break container use where nothing is
-		// persisted anyway.
-		dir = "."
+		return ""
 	}
 	return filepath.Join(dir, "coffer", "config.json")
 }
@@ -80,7 +124,15 @@ func configPath() string {
 func loadConfig() Config {
 	cfg := Config{Server: defaultServer}
 
-	if raw, err := os.ReadFile(configPath()); err == nil {
+	path := configPath()
+	raw, err := os.ReadFile(path)
+	if err != nil && os.Getenv("COFFER_CONFIG") == "" {
+		// Not where we look now. If it is where we used to look, this is a
+		// CLI that changed its mind and would otherwise have silently logged
+		// everybody out.
+		raw, err = os.ReadFile(legacyConfigPath())
+	}
+	if err == nil {
 		var stored Config
 		if json.Unmarshal(raw, &stored) == nil {
 			cfg = stored
