@@ -36,6 +36,11 @@ VERSION        ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 # /tmp) means `./bin/keyring` works after any target without a path hunt.
 BIN            ?= ./bin
 
+# Where `make install` puts the binaries. Defaults to $(go env GOPATH)/bin.
+# Override PREFIX to install somewhere else — PREFIX=/usr/local make install.
+PREFIX         ?= $(shell go env GOPATH)/bin
+DESTDIR        ?=
+
 # Match flags used by both `make build` and the Dockerfile's stage 1, so a
 # binary that passes locally is the one that passes in CI — including the
 # ldflags, which is where a version mismatch would otherwise creep in.
@@ -43,7 +48,7 @@ LDFLAGS = -s -w \
   -X main.version=$(VERSION) \
   -X github.com/rahulkj/coffer/internal/cli.version=$(VERSION)
 
-.PHONY: help build bin dist test race vet fmt lint check clean \
+.PHONY: help build bin install dist test race vet fmt lint check clean \
         run run-sqlite keygen build-image push-image image-inspect \
         render validate k8s-apply k8s-secret k8s-delete logs restart \
         dev-up dev-down smoke
@@ -51,6 +56,7 @@ LDFLAGS = -s -w \
 help:
 	@echo "Targets:"
 	@echo "  make build                        Build cofferd and keyring into ./bin"
+	@echo "  make install                      Install keyring CLI to $(PREFIX)/bin"
 	@echo "  make test                         Run every package's tests"
 	@echo "  make race                         Run the tests under the race detector"
 	@echo "  make check                        fmt + vet + test — what CI runs"
@@ -80,6 +86,13 @@ bin:
 	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN)/cofferd ./cmd/cofferd
 	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN)/keyring ./cmd/keyring
 	@echo "built $(BIN)/cofferd and $(BIN)/keyring ($(VERSION))"
+
+# install puts the keyring CLI into $(PREFIX)/bin (default /usr/local/bin).
+# Override PREFIX for a user-local install: PREFIX=$(HOME)/.local make install
+install: bin
+	@mkdir -p $(DESTDIR)$(PREFIX)/bin
+	@install -m 0755 $(BIN)/keyring $(DESTDIR)$(PREFIX)/keyring
+	@echo "installed $(DESTDIR)$(PREFIX)/keyring ($(VERSION))"
 
 # dist is `build` plus the cross-compiled tarballs the release would ship.
 # Not a separate idea — the same two commands for two GOOS/GOARCH pairs, so
