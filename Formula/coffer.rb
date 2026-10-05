@@ -23,6 +23,15 @@
 # mismatch here means the artifact is not the one this formula describes —
 # which is Homebrew refusing to install something unexpected, and the correct
 # outcome.
+#
+# NOTE: while this repository is private, `brew install` cannot fetch these
+# URLs — GitHub returns 404 for an unauthenticated download, and Homebrew
+# follows it. Verify a private release with:
+#
+#     gh release download v1.0.0 --pattern SHA256SUMS
+#     shasum -a 256 -c SHA256SUMS --ignore-missing
+#
+# Everything here works unchanged once the repository is public.
 class Coffer < Formula
   desc "Encrypted secrets store: cofferd server, keyring CLI"
   homepage "https://github.com/rahulkj/coffer"

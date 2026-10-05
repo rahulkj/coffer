@@ -110,6 +110,18 @@ Every release publishes four tarballs — `darwin_arm64`, `darwin_amd64`,
 `linux_arm64`, `linux_amd64` — each containing `keyring` and `cofferd`, plus a
 `SHA256SUMS` file and release notes listing every digest inline.
 
+> **This repository is private.** GitHub returns `404` for an
+> unauthenticated download of a private release, so `brew install` and a plain
+> `curl` will not work yet — use `gh` to fetch:
+>
+> ```sh
+> gh release download v1.0.0 --pattern 'coffer_1.0.0_darwin_arm64.tar.gz' --pattern SHA256SUMS
+> shasum -a 256 -c SHA256SUMS --ignore-missing
+> tar xzf coffer_1.0.0_darwin_arm64.tar.gz
+> ```
+>
+> Every command on this page works unchanged once the repository is public.
+
 ```sh
 VERSION=v1.0.0
 PLATFORM=darwin_arm64        # or darwin_amd64, linux_arm64, linux_amd64
