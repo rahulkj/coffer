@@ -1,18 +1,18 @@
 # Coffer
 
 ![Build & Deploy](https://github.com/rahulkj/coffer/actions/workflows/deploy.yml/badge.svg)
-![Stars](https://img.shields.io/badge/Stars-PRIVATE_REPO-lightgrey)
-![Go Version](https://img.shields.io/badge/Go_Version-PRIVATE_REPO-lightgrey)
-![License](https://img.shields.io/badge/License-PRIVATE_REPO-lightgrey)
-![Release Downloads](https://img.shields.io/badge/Release_Downloads-PRIVATE_REPO-lightgrey)
-![Visitors](https://img.shields.io/badge/Visitors-PRIVATE_REPO-lightgrey)
-
-<!-- When the repo goes public, replace the four PRIVATE_REPO badges above with:
 ![Stars](https://img.shields.io/github/stars/rahulkj/coffer?style=flat)
 ![Go Version](https://img.shields.io/github/go-mod/go-version/rahulkj/coffer)
 ![License](https://img.shields.io/github/license/rahulkj/coffer)
 ![Release Downloads](https://img.shields.io/github/downloads/rahulkj/coffer/total?style=flat)
 ![Visitors](https://img.shields.io/github/watchers/rahulkj/coffer?style=flat)
+
+<!-- When the repo goes public, replace the four PRIVATE_REPO badges above with:
+![Stars](https://img.shields.io/badge/Stars-PRIVATE_REPO-lightgrey)
+![Go Version](https://img.shields.io/badge/Go_Version-PRIVATE_REPO-lightgrey)
+![License](https://img.shields.io/badge/License-PRIVATE_REPO-lightgrey)
+![Release Downloads](https://img.shields.io/badge/Release_Downloads-PRIVATE_REPO-lightgrey)
+![Visitors](https://img.shields.io/badge/Visitors-PRIVATE_REPO-lightgrey)
 -->
 
 **Coffer** *(n.)* — a small, strongly made box for holding valuables.
