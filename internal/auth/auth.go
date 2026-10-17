@@ -12,7 +12,7 @@ import (
 	"fmt"
 	"strings"
 
-	"golang.org/x/crypto/argon2"
+	"github.com/rahulkj/coffer/internal/argon2"
 
 	"github.com/rahulkj/coffer/internal/rng"
 )

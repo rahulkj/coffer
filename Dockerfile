@@ -56,7 +56,7 @@ ARG TARGETARCH
 # ---------------------------------------------------------------------------
 # Stage 1 — build
 # ---------------------------------------------------------------------------
-FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.2-alpine AS build
 # Re-declared inside the stage: an ARG set before the first FROM is in scope
 # only for FROM lines, not for the RUN steps below. Without this re-declaration
 # ${TARGETARCH} would expand to an empty string and the build would silently
