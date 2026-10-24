@@ -837,7 +837,7 @@ func explainSecretError(err error, path, server string) error {
 	}
 	switch apiErr.Status {
 	case 404:
-		return fmt.Errorf("no secret at %q on %s (%w)", path, server, err)
+		return fmt.Errorf("secret not found or not accessible (access denied): %q on %s — ambiguous by design: the server deliberately does not say whether a secret exists there (it may be absent or may not exist, or you may lack read access) (%w)", path, server, err)
 	case 403:
 		return fmt.Errorf("denied: %s (%s) — ask an administrator for a grant covering this path",
 			apiErr.Message, server)

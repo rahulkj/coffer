@@ -340,7 +340,7 @@ ok "rm"
 
 assert_exit "get after delete exits 1" 1 "$K" get services/api/db/password
 GET_ERR="$("$K" get services/api/db/password 2>&1 || true)"
-assert_contains "get after delete says the path is missing" "$GET_ERR" "no secret at"
+assert_contains "get after delete says the path is missing" "$GET_ERR" "secret not found or not accessible (access denied)"
 
 # A deploy script that removes a secret on every run must not fail on its
 # second run — that is the entire point of --if-exists.
@@ -440,7 +440,7 @@ assert_eq "rotate kept the path" \
 # A rotation of something that is not there must not create it.
 assert_exit "rotate of a missing path exits 1" 1 "$K" rotate services/tokens/typo --force
 GET_TYPO="$("$K" get services/tokens/typo 2>&1 || true)"
-assert_contains "the refused rotate created nothing" "$GET_TYPO" "no secret at"
+assert_contains "the refused rotate created nothing" "$GET_TYPO" "secret not found or not accessible (access denied)"
 
 # A certificate rotation re-issues from what is stored, so the CN and the SANs
 # survive — a rotation that changed them would produce a certificate nothing
