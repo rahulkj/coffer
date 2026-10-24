@@ -263,6 +263,7 @@ type Token struct {
 // or the audit log may show without decrypting anything.
 type SecretMeta struct {
 	Path      string    `json:"path"`
+	Type      string    `json:"type"`
 	Version   int       `json:"version"`
 	KeyID     string    `json:"key_id"`
 	Note      string    `json:"note,omitempty"`
@@ -344,6 +345,7 @@ CREATE TABLE IF NOT EXISTS tokens (
 
 CREATE TABLE IF NOT EXISTS secrets (
     path        TEXT PRIMARY KEY,
+    type        TEXT NOT NULL DEFAULT 'value',
     version     INTEGER NOT NULL DEFAULT 1,
     key_id      TEXT NOT NULL,
     wrapped_dek %[1]s NOT NULL,
@@ -353,6 +355,28 @@ CREATE TABLE IF NOT EXISTS secrets (
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL,
     updated_by  TEXT NOT NULL DEFAULT ''
+);
+
+-- Every version ever written, including the current one. The current row
+-- above is the hot path — one lookup by path — and this table is only read
+-- by an explicit version-history request, so keeping a full history costs
+-- storage but never slows a normal read.
+--
+-- The ciphertext is the one that was current at that version. It is not a
+-- pointer to the live row: a rotation replaces the live row, and a history
+-- that followed it would be a history of nothing.
+CREATE TABLE IF NOT EXISTS secret_versions (
+    path       TEXT NOT NULL,
+    version    INTEGER NOT NULL,
+    type       TEXT NOT NULL DEFAULT 'value',
+    key_id     TEXT NOT NULL,
+    wrapped_dek %[1]s NOT NULL,
+    nonce      %[1]s NOT NULL,
+    ciphertext %[1]s NOT NULL,
+    note       TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    created_by TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (path, version)
 );
 
 CREATE TABLE IF NOT EXISTS audit_log (
@@ -370,6 +394,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
 CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log (at);
 CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit_log (actor);
 CREATE INDEX IF NOT EXISTS idx_secrets_updated ON secrets (updated_at);
+CREATE INDEX IF NOT EXISTS idx_secret_versions_path ON secret_versions (path, version);
 CREATE INDEX IF NOT EXISTS idx_tokens_user ON tokens (user_id);
 CREATE INDEX IF NOT EXISTS idx_tokens_expires ON tokens (expires_at);
 `, blob, autoInc)
@@ -395,7 +420,77 @@ func (s *Store) Migrate(ctx context.Context) error {
 			return fmt.Errorf("migrate: %w\nstatement: %s", err, stmt)
 		}
 	}
+
+	// CREATE TABLE IF NOT EXISTS does not add a column to a table that
+	// already exists. The type column arrived after the first deployments,
+	// so an existing store needs one ALTER that a fresh one never runs.
+	// It is additive and defaulted, which is why it is safe to apply
+	// automatically on every boot: an old row becomes a `value`, which is
+	// exactly what it was.
+	if err := s.ensureColumn(ctx, "secrets", "type", "type TEXT NOT NULL DEFAULT 'value'"); err != nil {
+		return err
+	}
 	return nil
+}
+
+// ensureColumn adds a column when it is missing.
+//
+// The table and column names are constants in this package, never user
+// input; the driver-specific check is the only portable way to ask "does
+// this column exist" without a migration table.
+func (s *Store) ensureColumn(ctx context.Context, table, column, definition string) error {
+	exists, err := s.columnExists(ctx, table, column)
+	if err != nil {
+		return fmt.Errorf("check column %s.%s: %w", table, column, err)
+	}
+	if exists {
+		return nil
+	}
+	if _, err := s.db.ExecContext(ctx, "ALTER TABLE "+table+" ADD COLUMN "+definition); err != nil {
+		return fmt.Errorf("add column %s.%s: %w", table, column, err)
+	}
+	return nil
+}
+
+func (s *Store) columnExists(ctx context.Context, table, column string) (bool, error) {
+	switch s.driver {
+	case DriverSQLite:
+		rows, err := s.db.QueryContext(ctx, "PRAGMA table_info("+table+")")
+		if err != nil {
+			return false, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var (
+				cid       int
+				name      string
+				ctype     string
+				notNull   int
+				dfltValue any
+				pk        int
+			)
+			if err := rows.Scan(&cid, &name, &ctype, &notNull, &dfltValue, &pk); err != nil {
+				return false, err
+			}
+			if name == column {
+				return true, nil
+			}
+		}
+		return false, rows.Err()
+	default:
+		var one int
+		err := s.db.QueryRowContext(ctx, s.rebind(`
+			SELECT 1 FROM information_schema.columns
+			WHERE table_schema = current_schema()
+			  AND table_name = ? AND column_name = ?`), table, column).Scan(&one)
+		if err == sql.ErrNoRows {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return true, nil
+	}
 }
 
 // ---------------------------------------------------------------------------

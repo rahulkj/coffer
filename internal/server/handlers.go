@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/rahulkj/coffer/internal/auth"
+	"github.com/rahulkj/coffer/internal/credtype"
 	"github.com/rahulkj/coffer/internal/paths"
 	"github.com/rahulkj/coffer/internal/store"
 )
@@ -183,11 +185,18 @@ type putSecretRequest struct {
 	// Value is the plaintext. It exists in this struct for exactly as long
 	// as the request, is encrypted immediately, and is never logged.
 	Value string `json:"value"`
-	Note  string `json:"note,omitempty"`
+
+	// Type names the shape of Value. An empty type is accepted for an old
+	// client and inferred from the value, which is how a username/password
+	// bundle written before types existed still lists as `user`.
+	Type string `json:"type,omitempty"`
+
+	Note string `json:"note,omitempty"`
 }
 
 type secretResponse struct {
 	Path      string    `json:"path"`
+	Type      string    `json:"type"`
 	Value     string    `json:"value"`
 	Version   int       `json:"version"`
 	Note      string    `json:"note,omitempty"`
@@ -199,6 +208,7 @@ type secretResponse struct {
 
 type metaResponse struct {
 	Path      string    `json:"path"`
+	Type      string    `json:"type"`
 	Version   int       `json:"version"`
 	Note      string    `json:"note,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
@@ -220,6 +230,16 @@ func (s *Server) handleGetSecret(w http.ResponseWriter, r *http.Request) {
 	if !acc.Allowed {
 		s.auditRead(r.Context(), u, path, clientIP(r), "deny")
 		writeError(w, http.StatusForbidden, acc.Reason)
+		return
+	}
+
+	// Version history is a query on the same route rather than a child
+	// route. `GET /api/v1/secrets/{path...}/versions` would be a more
+	// specific pattern, and would therefore steal a real secret whose path
+	// happens to end in `/versions` — the same trap the generate endpoint
+	// documents. A query parameter cannot shadow a path.
+	if raw := r.URL.Query().Get("versions"); raw != "" {
+		s.handleGetSecretVersions(w, r, path, u, raw)
 		return
 	}
 
@@ -247,6 +267,7 @@ func (s *Server) handleGetSecret(w http.ResponseWriter, r *http.Request) {
 	s.auditRead(r.Context(), u, path, clientIP(r), "allow")
 	writeJSON(w, http.StatusOK, secretResponse{
 		Path:      sec.Path,
+		Type:      sec.Type,
 		Value:     string(plain),
 		Version:   sec.Version,
 		Note:      sec.Note,
@@ -255,6 +276,88 @@ func (s *Server) handleGetSecret(w http.ResponseWriter, r *http.Request) {
 		UpdatedAt: sec.UpdatedAt,
 		UpdatedBy: sec.UpdatedBy,
 	})
+}
+
+type versionsResponse struct {
+	Path     string           `json:"path"`
+	Versions []secretResponse `json:"versions"`
+}
+
+// handleGetSecretVersions returns the current value and its predecessors.
+//
+// A history read is still a read of every value it returns, so it is gated
+// on ActionRead for the path and logged once as `secret.read`. It is not a
+// way around the grant system: a caller who can read the path can already
+// call GET N times, and a caller who cannot is refused before the first
+// row is decrypted.
+func (s *Server) handleGetSecretVersions(w http.ResponseWriter, r *http.Request, path string, u store.User, rawLimit string) {
+	limit, err := strconv.Atoi(rawLimit)
+	if err != nil || limit < 1 {
+		writeError(w, http.StatusBadRequest, "versions must be a positive number")
+		return
+	}
+	if limit > 100 {
+		limit = 100
+	}
+
+	current, err := s.store.GetSecret(r.Context(), path)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "secret not found or not accessible: "+path)
+			return
+		}
+		s.log.Error("get secret failed", "err", err, "path", path)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	history, err := s.store.GetSecretVersions(r.Context(), path, limit)
+	if err != nil {
+		s.log.Error("get secret versions failed", "err", err, "path", path)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+
+	// The live row is authoritative and may be newer than anything history
+	// has, or the only row a store predating history has. Put it first,
+	// then add history entries that are genuinely older.
+	rows := []*store.Secret{current}
+	seen := map[int]bool{current.Version: true}
+	for i := range history {
+		if seen[history[i].Version] {
+			continue
+		}
+		seen[history[i].Version] = true
+		rows = append(rows, &history[i])
+		if len(rows) == limit {
+			break
+		}
+	}
+
+	out := make([]secretResponse, 0, len(rows))
+	for _, sec := range rows {
+		plain, err := s.ring.Open(sec.KeyID, sec.Path, sec.WrappedDEK, sec.Nonce, sec.Ciphertext)
+		if err != nil {
+			s.log.Error("decrypt failed", "path", path, "version", sec.Version, "key_id", sec.KeyID, "err", err)
+			writeError(w, http.StatusInternalServerError,
+				"could not decrypt "+path+" version "+strconv.Itoa(sec.Version)+
+					": key "+sec.KeyID+" is not configured on this server")
+			return
+		}
+		out = append(out, secretResponse{
+			Path:      sec.Path,
+			Type:      sec.Type,
+			Value:     string(plain),
+			Version:   sec.Version,
+			Note:      sec.Note,
+			KeyID:     sec.KeyID,
+			CreatedAt: sec.CreatedAt,
+			UpdatedAt: sec.UpdatedAt,
+			UpdatedBy: sec.UpdatedBy,
+		})
+	}
+
+	s.auditRead(r.Context(), u, path, clientIP(r), "allow")
+	writeJSON(w, http.StatusOK, versionsResponse{Path: path, Versions: out})
 }
 
 // handlePutSecret creates or updates a secret.
@@ -278,6 +381,34 @@ func (s *Server) handlePutSecret(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Resolve the type before encrypting. An empty type is inferred from
+	// the value so a client that predates types still produces useful
+	// metadata, but an explicitly named type is validated: a `database`
+	// with no password is a mistake worth refusing at the door rather than
+	// discovering when a deploy tries to connect with it.
+	//
+	// The inferred type is a label, not a promise. A legacy caller can store
+	// `{"username": ..., "password": ..., "tenant": ...}` and the guess is
+	// `user`, but rejecting that write for the extra field would break the
+	// exact client the inference exists to support. Only a type the caller
+	// named is held to the schema.
+	t := credtype.Value
+	explicit := req.Type != ""
+	if explicit {
+		var err error
+		t, err = credtype.Parse(req.Type)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := credtype.MustLookup(t).ValidateValue(req.Value); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	} else {
+		t = credtype.Infer(req.Value)
+	}
+
 	// Encrypt before anything else. The plaintext is in `req` only until
 	// this line.
 	wrapped, nonce, ciphertext, err := s.ring.Seal(path, []byte(req.Value))
@@ -290,6 +421,7 @@ func (s *Server) handlePutSecret(w http.ResponseWriter, r *http.Request) {
 	sec := &store.Secret{
 		SecretMeta: store.SecretMeta{
 			Path:  path,
+			Type:  string(t),
 			KeyID: s.ring.ActiveID(),
 			Note:  req.Note,
 		},
@@ -306,6 +438,7 @@ func (s *Server) handlePutSecret(w http.ResponseWriter, r *http.Request) {
 	s.auditWrite(r.Context(), u, path, clientIP(r), "allow")
 	writeJSON(w, http.StatusOK, metaResponse{
 		Path:      sec.Path,
+		Type:      sec.Type,
 		Version:   sec.Version,
 		Note:      sec.Note,
 		CreatedAt: sec.CreatedAt,
@@ -370,6 +503,21 @@ func (s *Server) handleListSecrets(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A type filter is a listing convenience, not an access control: the
+	// grants still decide what is visible, and this only narrows what is
+	// returned. Unknown names are a 400 rather than an empty list, because
+	// `--type databse` silently returning nothing looks like an empty
+	// namespace.
+	var typeFilter string
+	if raw := q.Get("type"); raw != "" {
+		t, err := credtype.Parse(raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		typeFilter = string(t)
+	}
+
 	u := userFrom(r.Context())
 	grants := grantsFrom(r.Context())
 
@@ -417,9 +565,13 @@ func (s *Server) handleListSecrets(w http.ResponseWriter, r *http.Request) {
 			if seen[sec.Path] {
 				continue
 			}
+			if typeFilter != "" && sec.Type != typeFilter {
+				continue
+			}
 			seen[sec.Path] = true
 			out = append(out, metaResponse{
 				Path:      sec.Path,
+				Type:      sec.Type,
 				Version:   sec.Version,
 				Note:      sec.Note,
 				CreatedAt: sec.CreatedAt,

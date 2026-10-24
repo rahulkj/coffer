@@ -407,6 +407,70 @@ func TestSecretCRUD(t *testing.T) {
 	}
 }
 
+// Every write records the version it replaced, in the same transaction as the
+// live row, so `get --versions` can answer "what was it before" and a delete
+// takes the history with it.
+func TestSecretHistory(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+
+	const path = "/services/api/db/password"
+	for i, value := range []string{"one", "two", "three"} {
+		sec := &Secret{
+			SecretMeta: SecretMeta{Path: path, Type: "password", KeyID: "k1", Note: fmt.Sprintf("n%d", i)},
+			WrappedDEK: []byte{1}, Nonce: []byte{2}, Ciphertext: []byte(value),
+		}
+		if err := s.PutSecret(ctx, sec, fmt.Sprintf("actor%d", i)); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+		if sec.Version != i+1 {
+			t.Fatalf("write %d version = %d, want %d", i, sec.Version, i+1)
+		}
+	}
+
+	history, err := s.GetSecretVersions(ctx, path, 10)
+	if err != nil {
+		t.Fatalf("GetSecretVersions: %v", err)
+	}
+	if len(history) != 3 {
+		t.Fatalf("history has %d entries, want 3", len(history))
+	}
+	// Newest first, and each entry is the ciphertext that was current then.
+	for i, want := range []string{"three", "two", "one"} {
+		if string(history[i].Ciphertext) != want {
+			t.Errorf("history[%d] = %q, want %q", i, history[i].Ciphertext, want)
+		}
+		if history[i].Version != 3-i {
+			t.Errorf("history[%d] version = %d, want %d", i, history[i].Version, 3-i)
+		}
+		if history[i].Type != "password" {
+			t.Errorf("history[%d] type = %q, want password", i, history[i].Type)
+		}
+	}
+
+	// The limit is honored, and it takes the newest.
+	limited, err := s.GetSecretVersions(ctx, path, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(limited) != 2 || limited[0].Version != 3 || limited[1].Version != 2 {
+		t.Errorf("limited history = %+v, want versions 3 and 2", limited)
+	}
+
+	// Deleting the secret deletes the history: a version for a path that no
+	// longer exists is a ghost, not a backup.
+	if err := s.DeleteSecret(ctx, path); err != nil {
+		t.Fatalf("DeleteSecret: %v", err)
+	}
+	after, err := s.GetSecretVersions(ctx, path, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != 0 {
+		t.Errorf("history survived the delete: %+v", after)
+	}
+}
+
 // Two concurrent rotations must not lose one another. The read-modify-write
 // version bump happens inside the upsert, so the second write sees the
 // first's version.

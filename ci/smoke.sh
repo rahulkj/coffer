@@ -389,6 +389,44 @@ assert_not_contains "password read must not leak the username into the same fiel
   "$PASS_OUT" "dbadmin"
 
 # ---------------------------------------------------------------------------
+# Typed credentials
+# ---------------------------------------------------------------------------
+echo "• typed credentials"
+
+"$K" set prod/database --type database \
+  --url 'postgres://app@db:5432/app' --username app --password 'db-pass' \
+  >/dev/null 2>&1 || bad "set --type database failed"
+ok "set stored a typed database credential"
+
+DB_USER="$("$K" get prod/database --key username 2>/dev/null || true)"
+assert_eq "get --key reaches a typed field" "$DB_USER" "app"
+DB_PASS="$("$K" get prod/database --key password 2>/dev/null || true)"
+assert_eq "get --key password returns the password" "$DB_PASS" "db-pass"
+
+# The type is metadata: it survives the round trip and is what the listing
+# filters on, without the value ever being decrypted to produce it.
+DB_TYPE="$(printf '%s' "$("$K" get prod/database --json 2>/dev/null)" | grep -o '"type": *"[^"]*"' | head -1 | sed -e 's/.*: *"//' -e 's/"$//')"
+assert_eq "the stored document carries the type" "$DB_TYPE" "database"
+LS_OUT="$("$K" ls /prod --type database 2>/dev/null || true)"
+assert_contains "ls --type database finds the path" "$LS_OUT" "/prod/database"
+LS_NONE="$("$K" ls /prod --type certificate 2>/dev/null || true)"
+assert_not_contains "ls --type excludes other types" "$LS_NONE" "/prod/database"
+FIND_OUT="$("$K" find /prod --type database --quiet 2>/dev/null || true)"
+assert_eq "find prints only the path" "$FIND_OUT" "/prod/database"
+
+# A required field is refused before the value is encrypted, and an unknown
+# type is a usage error rather than a silent `value`.
+assert_exit "a database with no password is refused before writing" 2 "$K" set prod/broken --type database --url 'postgres://db/app'
+assert_exit "an unknown type is a usage error" 2 "$K" set prod/nonsense --type databse --value x
+
+# Every write is a version, newest first, and --quiet leaves only values.
+"$K" set prod/history --type password --value one --force >/dev/null 2>&1
+"$K" set prod/history --type password --value two --force >/dev/null 2>&1
+"$K" set prod/history --type password --value three --force >/dev/null 2>&1
+VERSIONS="$("$K" get prod/history --versions 2 --quiet 2>/dev/null || true)"
+assert_eq "get --versions returns the newest two values" "$VERSIONS" "$(printf 'three\ntwo')"
+
+# ---------------------------------------------------------------------------
 # Generating and rotating
 # ---------------------------------------------------------------------------
 echo "• generating"

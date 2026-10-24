@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/rahulkj/coffer/internal/credtype"
 	"github.com/rahulkj/coffer/internal/rng"
 )
 
@@ -42,6 +43,7 @@ type generateRequest struct {
 	Alphabet  string `json:"alphabet,omitempty"`
 	Symbols   bool   `json:"symbols,omitempty"`
 	Username  string `json:"username,omitempty"`
+	Type      string `json:"type,omitempty"`
 	Note      string `json:"note,omitempty"`
 	Reveal    bool   `json:"reveal,omitempty"`
 	Overwrite bool   `json:"overwrite,omitempty"`
@@ -188,6 +190,7 @@ func passgenRemote(path string, opts rng.Options, username, note string, show, f
 		Alphabet: opts.Alphabet.String(),
 		Symbols:  opts.Symbols,
 		Username: username,
+		Type:     mintedType(username),
 		Note:     note,
 		Reveal:   show,
 		// `existed`, not `existed || force`. The flag decides whether to ask
@@ -223,6 +226,15 @@ func passgenRemote(path string, opts rng.Options, username, note string, show, f
 	return nil
 }
 
+// mintedType names the type of a generated credential: a username makes it a
+// `user`, and no username makes it a `password`.
+func mintedType(username string) string {
+	if username != "" {
+		return string(credtype.User)
+	}
+	return string(credtype.Password)
+}
+
 // passgenLocal generates here and stores it with a PUT.
 //
 // The value crosses the network in the request body. That is the cost, stated
@@ -242,7 +254,7 @@ func passgenLocal(path string, opts rng.Options, username, note string, show, fo
 		stored = blob
 	}
 
-	saved, readable, err := storeValueAt(path, stored, note, force)
+	saved, readable, err := storeValueAt(path, mintedType(username), stored, note, force)
 	if err != nil {
 		return err
 	}
@@ -405,6 +417,7 @@ func cmdRotate(fs *flag.FlagSet, args []string) error {
 		return explainSecretError(err, path, cfg.Server)
 	}
 	fields, isBundle := decodeBundle(doc.Value)
+	typ := storedType(doc)
 
 	resolved := strings.ToLower(*kind)
 	if resolved == "" {
@@ -425,7 +438,7 @@ func cmdRotate(fs *flag.FlagSet, args []string) error {
 	// question the CLI already knows the answer to, and answering it first is
 	// what makes the refusal legible.
 	if resolved == "cert" {
-		return rotateCertificate(client, cfg, path, fields, isBundle, *force, certOverrides{
+		return rotateCertificate(client, cfg, path, fields, isBundle, typ, *force, certOverrides{
 			cn: *cn, dns: dns.specs, ips: ips.specs, days: *days, keyType: *keyType,
 			outCert: *outCert, outKey: *outKey,
 			caCert: *caCert, caKey: *caKey, caPath: *caPath,
@@ -435,9 +448,23 @@ func cmdRotate(fs *flag.FlagSet, args []string) error {
 	if err != nil {
 		return err
 	}
-	return rotatePassword(client, cfg, path, fields, isBundle, *force, passwordOverrides{
+	return rotatePassword(client, cfg, path, fields, isBundle, typ, *force, passwordOverrides{
 		opts: opts, note: *note, show: *show, local: *local,
 	})
+}
+
+// storedType is the type to write back when a command replaces a value in
+// place.
+//
+// A row from before types existed carries the column default, `value`, even
+// when its contents are a certificate bundle. Asking the value what it is
+// keeps a rotation from demoting that certificate to an opaque string; an
+// explicitly typed row is left exactly as it was.
+func storedType(doc secretDoc) string {
+	if doc.Type != "" && doc.Type != string(credtype.Value) {
+		return doc.Type
+	}
+	return string(credtype.Infer(doc.Value))
 }
 
 type passwordOverrides struct {
@@ -456,7 +483,7 @@ type passwordOverrides struct {
 // `{"username": "api", "password": "..."}` with a bare string destroys a
 // username nobody asked to lose, and the service it belonged to stops
 // authenticating with no indication that this command was why.
-func rotatePassword(client *Client, cfg Config, path string, fields map[string]string, isBundle bool, force bool, ov passwordOverrides) error {
+func rotatePassword(client *Client, cfg Config, path string, fields map[string]string, isBundle bool, typ string, force bool, ov passwordOverrides) error {
 	if isBundle {
 		if _, hasPassword := fields["password"]; !hasPassword {
 			return usagef("%s is a bundle with no password field (it has %s) — there is no password here to rotate\n"+
@@ -496,6 +523,7 @@ func rotatePassword(client *Client, cfg Config, path string, fields map[string]s
 			Length:    ov.opts.Length,
 			Alphabet:  ov.opts.Alphabet.String(),
 			Symbols:   ov.opts.Symbols,
+			Type:      string(credtype.Password),
 			Reveal:    ov.show,
 			Overwrite: true,
 		})
@@ -536,7 +564,7 @@ func rotatePassword(client *Client, cfg Config, path string, fields map[string]s
 			return err
 		}
 	}
-	saved, readable, err := putValue(client, path, stored, ov.note)
+	saved, readable, err := putValue(client, path, typ, stored, ov.note)
 	if err != nil {
 		return explainSecretError(err, path, cfg.Server)
 	}
@@ -622,7 +650,7 @@ type certOverrides struct {
 // The parameters come from the stored certificate, so the command is the path
 // and nothing else. Anything given explicitly wins — a rotation where you
 // cannot also change the validity period is a rotation you have to do twice.
-func rotateCertificate(client *Client, cfg Config, path string, fields map[string]string, isBundle bool, force bool, ov certOverrides) error {
+func rotateCertificate(client *Client, cfg Config, path string, fields map[string]string, isBundle bool, typ string, force bool, ov certOverrides) error {
 	if !isBundle {
 		return usagef("%s does not hold a certificate bundle — its value is a plain string, "+
 			"so there are no SANs or key type to recover\n"+
@@ -726,7 +754,7 @@ func rotateCertificate(client *Client, cfg Config, path string, fields map[strin
 	if err != nil {
 		return err
 	}
-	saved, readable, err := putValue(client, path, bundle, "")
+	saved, readable, err := putValue(client, path, typ, bundle, "")
 	if err != nil {
 		return explainSecretError(err, path, cfg.Server)
 	}
@@ -761,7 +789,7 @@ func rotateCertificate(client *Client, cfg Config, path string, fields map[strin
 // the write having succeeded is the fact that matters: a caller that treats an
 // unreadable acknowledgement as a failure will retry, and retrying a rotation
 // is not a no-op.
-func storeValueAt(path, value, note string, force bool) (secretDoc, bool, error) {
+func storeValueAt(path, typ, value, note string, force bool) (secretDoc, bool, error) {
 	_, client, err := authedClient()
 	if err != nil {
 		return secretDoc{}, false, err
@@ -769,7 +797,7 @@ func storeValueAt(path, value, note string, force bool) (secretDoc, bool, error)
 	if _, err := confirmReplace(client, path, force, "overwrite an existing secret"); err != nil {
 		return secretDoc{}, false, err
 	}
-	return putValue(client, path, value, note)
+	return putValue(client, path, typ, value, note)
 }
 
 // putValue is storeValueAt for a caller that already holds a client and has
@@ -779,8 +807,11 @@ func storeValueAt(path, value, note string, force bool) (secretDoc, bool, error)
 // Splitting them is what stops rotation from asking twice: a command whose
 // entire purpose is replacing a value that is already there must not stop to
 // ask whether it may.
-func putValue(client *Client, path, value, note string) (secretDoc, bool, error) {
+func putValue(client *Client, path, typ, value, note string) (secretDoc, bool, error) {
 	body := map[string]string{"value": value}
+	if typ != "" {
+		body["type"] = typ
+	}
 	if note != "" {
 		body["note"] = note
 	}

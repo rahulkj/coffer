@@ -61,12 +61,19 @@ var commands = []command{
 		"keyring set /prod/db_url --value 'postgres://user:pass@host:5432/db'",
 		"keyring set /prod/tls --field cert=cert.pem --field key=key.pem --field ca=ca.pem",
 		"keyring set /prod/tls -f cert=cert.pem -f key=key.pem",
+		"keyring set /prod/db --type database --url postgres://app@db:5432/app --password 'db-pass'",
+		"keyring set /prod/registry --type registry --url harbor.example.com --username robot --password 'token'",
+		"keyring set /prod/s3 --type s3 --bucket backups --access-key AKIA... --secret-key '...'",
+		"keyring set /prod/ssh --type ssh --private-key @~/.ssh/id_ed25519 --public-key @~/.ssh/id_ed25519.pub",
 	}},
 	{"get", "fetch a secret by path", cmdGet, false, []string{
 		"keyring get services/api/db/password --raw | psql ...",
 		"keyring get /prod/database --field password",
 		"keyring get /prod/database -f password",
+		"keyring get /prod/database --key username",
 		"keyring get /prod/tls --field cert",
+		"keyring get /prod/database --quiet          # value only, no metadata footer",
+		"keyring get /prod/database --versions 5     # the last five values",
 	}},
 	{"rm", "delete a secret by path", cmdRm, false, []string{
 		"keyring rm /prod/tls --force",
@@ -75,6 +82,12 @@ var commands = []command{
 	{"ls", "list the secrets you can see", cmdLs, false, []string{
 		"keyring ls /services --recursive",
 		"keyring ls / -l",
+		"keyring ls /prod --type database",
+	}},
+	{"find", "print the paths that match", cmdFind, false, []string{
+		"keyring find /prod --type database",
+		"keyring find / --name backup",
+		"for p in $(keyring find /prod --type s3); do echo \"$p\"; done",
 	}},
 
 	{"passgen", "generate a password or a token", cmdPassgen, false, []string{
@@ -297,7 +310,7 @@ func isSession(name string) bool {
 
 func isSecret(name string) bool {
 	switch name {
-	case "set", "get", "rm", "ls", "certgen", "rotate", "export", "import":
+	case "set", "get", "rm", "ls", "find", "certgen", "rotate", "export", "import":
 		return true
 	}
 	return false
@@ -344,12 +357,27 @@ func extractGlobals(args []string) ([]string, globalFlags, error) {
 			global.json = true
 		case "--no-color", "--no-colour", "-C":
 			global.noColor = true
-		case "--server", "--url":
+		case "--server":
 			if i+1 >= len(args) {
 				return nil, global, fmt.Errorf("%s needs a value, e.g. --server https://coffer.internal", arg)
 			}
 			global.server = args[i+1]
 			i++
+		case "--url":
+			// `--url` is a global alias for --server only before the
+			// sub-command. After it, the name belongs to the command:
+			// `keyring set /prod/db --type database --url postgres://...`
+			// is a database URL, and swallowing it here would silently
+			// store a credential with no address.
+			if len(rest) == 0 {
+				if i+1 >= len(args) {
+					return nil, global, fmt.Errorf("%s needs a value, e.g. --server https://coffer.internal", arg)
+				}
+				global.server = args[i+1]
+				i++
+			} else {
+				rest = append(rest, arg)
+			}
 		default:
 			rest = append(rest, arg)
 		}

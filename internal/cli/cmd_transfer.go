@@ -35,7 +35,7 @@ import (
 //
 // # What is in the document
 //
-// Exactly the three things a `set` can write: path, value, note. Not the
+// Exactly the four things a `set` can write: path, type, value, note. Not the
 // version, key id or timestamps — those are the server's to assign, and
 // carrying them would imply an import can restore them, which it cannot and
 // should not. The consequence is the useful one: an import is a sequence of
@@ -48,7 +48,14 @@ import (
 // reading a document whose shape has moved is to silently drop the fields you
 // did not recognise — which, for a restore, is a credential that was never
 // written and a report that said everything was fine.
-const docVersion = 1
+//
+// Version 2 added `type`. A version-1 document is still accepted: it is a
+// valid restore, every entry simply arrives untyped and the server infers the
+// shape exactly as it does for a pre-type client.
+const (
+	docVersion    = 2
+	minDocVersion = 1
+)
 
 // bundle is one secret as it appears in a document.
 //
@@ -58,6 +65,7 @@ const docVersion = 1
 // of thing that parses differently in two YAML implementations.
 type exportEntry struct {
 	Path  string `json:"path" yaml:"path"`
+	Type  string `json:"type,omitempty" yaml:"type,omitempty"`
 	Value string `json:"value" yaml:"value"`
 	Note  string `json:"note,omitempty" yaml:"note,omitempty"`
 }
@@ -209,10 +217,10 @@ func decodeAs(raw []byte, f format) (*exportDoc, error) {
 // nor the new one describes, and the operator has to work out which eleven
 // landed.
 func (d *exportDoc) validate() error {
-	if d.Version != docVersion {
-		return usagef("this document is version %d and this build understands version %d — "+
+	if d.Version < minDocVersion || d.Version > docVersion {
+		return usagef("this document is version %d and this build understands versions %d to %d — "+
 			"export it again with the version of keyring you are importing into",
-			d.Version, docVersion)
+			d.Version, minDocVersion, docVersion)
 	}
 	if len(d.Secrets) == 0 {
 		return usagef("the document contains no secrets — check the path with --prefix on the machine that exported it")
@@ -340,7 +348,7 @@ func cmdExport(fs *flag.FlagSet, args []string) error {
 			// the ones nobody would notice until they needed them.
 			return fmt.Errorf("exporting %s: %w (the document was not written — nothing partial is left behind)", p, err)
 		}
-		doc.Secrets = append(doc.Secrets, exportEntry{Path: p, Value: sec.Value, Note: sec.Note})
+		doc.Secrets = append(doc.Secrets, exportEntry{Path: p, Type: sec.Type, Value: sec.Value, Note: sec.Note})
 	}
 	doc.Count = len(doc.Secrets)
 
@@ -545,7 +553,7 @@ func cmdImport(fs *flag.FlagSet, args []string) error {
 
 	written, updated := 0, 0
 	for i, s := range doc.Secrets {
-		saved, readable, err := putValue(client, s.Path, s.Value, s.Note)
+		saved, readable, err := putValue(client, s.Path, s.Type, s.Value, s.Note)
 		if err != nil {
 			// Stop, and say exactly how far it got. Continuing would apply
 			// the rest of a document whose earlier half is already committed,

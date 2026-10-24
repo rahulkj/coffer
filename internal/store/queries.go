@@ -395,7 +395,24 @@ func (s *Store) PurgeExpiredTokens(ctx context.Context, grace string) (int64, er
 // upsert; doing it as SELECT-then-INSERT would race two concurrent rotations
 // and lose one.
 func (s *Store) PutSecret(ctx context.Context, sec *Secret, actor string) error {
+	if sec.Type == "" {
+		// A store-level caller that does not know about types is writing
+		// the one shape every pre-type secret had. Defaulting here keeps
+		// that caller working without teaching the store what a type is.
+		sec.Type = "value"
+	}
 	now := s.now()
+
+	// One transaction for the live row and its history. The history insert
+	// must not be able to fail after the live row changed: a version that
+	// exists but has no history is a gap in the one feature that answers
+	// "what was it before", and the operator would have no way to tell it
+	// from a version that was never written.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("put secret: begin: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // rollback after commit is a no-op
 
 	// Read the current version inside the statement so the increment is
 	// atomic against concurrent writers rather than read-modify-write.
@@ -403,11 +420,12 @@ func (s *Store) PutSecret(ctx context.Context, sec *Secret, actor string) error 
 	// Both dialects support ON CONFLICT ... DO UPDATE, so this is shared.
 	// SQLite and Postgres both expose `secrets.version` in the DO UPDATE
 	// clause.
-	err := s.db.QueryRowContext(ctx, s.rebind(`
-		INSERT INTO secrets (path, version, key_id, wrapped_dek, nonce, ciphertext, note,
+	err = tx.QueryRowContext(ctx, s.rebind(`
+		INSERT INTO secrets (path, type, version, key_id, wrapped_dek, nonce, ciphertext, note,
 		                     created_at, updated_at, updated_by)
-		VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (path) DO UPDATE SET
+		    type        = excluded.type,
 		    version     = secrets.version + 1,
 		    key_id      = excluded.key_id,
 		    wrapped_dek = excluded.wrapped_dek,
@@ -417,11 +435,27 @@ func (s *Store) PutSecret(ctx context.Context, sec *Secret, actor string) error 
 		    updated_at  = excluded.updated_at,
 		    updated_by  = excluded.updated_by
 		RETURNING version`),
-		sec.Path, sec.KeyID, sec.WrappedDEK, sec.Nonce, sec.Ciphertext, sec.Note,
+		sec.Path, sec.Type, sec.KeyID, sec.WrappedDEK, sec.Nonce, sec.Ciphertext, sec.Note,
 		now, now, actor).
 		Scan(&sec.Version)
 	if err != nil {
 		return fmt.Errorf("put secret: %w", err)
+	}
+
+	// The history row is written after the version number is known, and
+	// inside the same transaction, so a reader never sees a version whose
+	// own value is already gone.
+	if _, err := tx.ExecContext(ctx, s.rebind(`
+		INSERT INTO secret_versions (path, version, type, key_id, wrapped_dek, nonce,
+		                             ciphertext, note, created_at, created_by)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+		sec.Path, sec.Version, sec.Type, sec.KeyID, sec.WrappedDEK, sec.Nonce,
+		sec.Ciphertext, sec.Note, now, actor); err != nil {
+		return fmt.Errorf("put secret history: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("put secret: commit: %w", err)
 	}
 	sec.CreatedAt = parseTime(now)
 	sec.UpdatedAt = parseTime(now)
@@ -437,10 +471,10 @@ func (s *Store) GetSecret(ctx context.Context, path string) (*Secret, error) {
 		updated string
 	)
 	err := s.db.QueryRowContext(ctx, s.rebind(`
-		SELECT path, version, key_id, wrapped_dek, nonce, ciphertext, note,
+		SELECT path, type, version, key_id, wrapped_dek, nonce, ciphertext, note,
 		       created_at, updated_at, updated_by
 		FROM secrets WHERE path = ?`), path).
-		Scan(&sec.Path, &sec.Version, &sec.KeyID, &sec.WrappedDEK, &sec.Nonce,
+		Scan(&sec.Path, &sec.Type, &sec.Version, &sec.KeyID, &sec.WrappedDEK, &sec.Nonce,
 			&sec.Ciphertext, &sec.Note, &created, &updated, &sec.UpdatedBy)
 	if isNotFound(err) {
 		return nil, ErrNotFound
@@ -457,11 +491,73 @@ func (s *Store) GetSecret(ctx context.Context, path string) (*Secret, error) {
 // so a delete of an already-gone path is distinguishable from a successful
 // one — an idempotent script wants to know.
 func (s *Store) DeleteSecret(ctx context.Context, path string) error {
-	res, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM secrets WHERE path = ?`), path)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("delete secret: begin: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // rollback after commit is a no-op
+
+	// History first. If the live row is already gone, the history is
+	// orphaned data for a path that no longer exists — clean it up rather
+	// than leaving a reader-visible ghost behind. The ErrNotFound return is
+	// still what a caller gets, because the secret itself was not there.
+	if _, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM secret_versions WHERE path = ?`), path); err != nil {
+		return fmt.Errorf("delete secret history: %w", err)
+	}
+	res, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM secrets WHERE path = ?`), path)
 	if err != nil {
 		return fmt.Errorf("delete secret: %w", err)
 	}
-	return requireRow(res)
+	if err := requireRow(res); err != nil {
+		if err == ErrNotFound {
+			// Commit the history cleanup even though the answer is "not
+			// found"; an orphan row is not a secret anyone can read.
+			if cerr := tx.Commit(); cerr != nil {
+				return fmt.Errorf("delete secret: commit: %w", cerr)
+			}
+		}
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("delete secret: commit: %w", err)
+	}
+	return nil
+}
+
+// GetSecretVersions returns a path's history, newest first.
+//
+// The current version is usually also in this table, but callers should
+// still read the live row: a store that predates history has none here, and
+// the live row is the authority on what is current.
+func (s *Store) GetSecretVersions(ctx context.Context, path string, limit int) ([]Secret, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 10
+	}
+	rows, err := s.db.QueryContext(ctx, s.rebind(`
+		SELECT path, type, version, key_id, wrapped_dek, nonce, ciphertext, note,
+		       created_at, created_by
+		FROM secret_versions WHERE path = ?
+		ORDER BY version DESC LIMIT ?`), path, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list secret versions: %w", err)
+	}
+	defer rows.Close()
+
+	var out []Secret
+	for rows.Next() {
+		var (
+			sec     Secret
+			created string
+		)
+		if err := rows.Scan(&sec.Path, &sec.Type, &sec.Version, &sec.KeyID, &sec.WrappedDEK,
+			&sec.Nonce, &sec.Ciphertext, &sec.Note, &created, &sec.UpdatedBy); err != nil {
+			return nil, fmt.Errorf("scan secret version: %w", err)
+		}
+		sec.CreatedAt = parseTime(created)
+		sec.UpdatedAt = sec.CreatedAt
+		out = append(out, sec)
+	}
+	return out, rows.Err()
 }
 
 // ListSecrets returns metadata for secrets under a prefix, newest first.
@@ -490,7 +586,7 @@ func (s *Store) ListSecrets(ctx context.Context, prefix string, recursive bool) 
 	// latter, `%` swallows the first slash, so every direct child matches
 	// the exclusion too and the query returns nothing.
 	const projection = `
-		SELECT path, version, key_id, note, created_at, updated_at, updated_by
+		SELECT path, type, version, key_id, note, created_at, updated_at, updated_by
 		FROM secrets`
 
 	var (
@@ -526,7 +622,7 @@ func (s *Store) ListSecrets(ctx context.Context, prefix string, recursive bool) 
 // path, which must touch every row.
 func (s *Store) AllSecrets(ctx context.Context) ([]Secret, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT path, version, key_id, wrapped_dek, nonce, ciphertext, note,
+		SELECT path, type, version, key_id, wrapped_dek, nonce, ciphertext, note,
 		       created_at, updated_at, updated_by
 		FROM secrets ORDER BY path`)
 	if err != nil {
@@ -541,7 +637,7 @@ func (s *Store) AllSecrets(ctx context.Context) ([]Secret, error) {
 			created string
 			updated string
 		)
-		if err := rows.Scan(&sec.Path, &sec.Version, &sec.KeyID, &sec.WrappedDEK, &sec.Nonce,
+		if err := rows.Scan(&sec.Path, &sec.Type, &sec.Version, &sec.KeyID, &sec.WrappedDEK, &sec.Nonce,
 			&sec.Ciphertext, &sec.Note, &created, &updated, &sec.UpdatedBy); err != nil {
 			return nil, fmt.Errorf("scan secret: %w", err)
 		}
@@ -706,7 +802,7 @@ func scanSecretMeta(rows *sql.Rows) ([]SecretMeta, error) {
 			created string
 			updated string
 		)
-		if err := rows.Scan(&m.Path, &m.Version, &m.KeyID, &m.Note, &created, &updated, &m.UpdatedBy); err != nil {
+		if err := rows.Scan(&m.Path, &m.Type, &m.Version, &m.KeyID, &m.Note, &created, &updated, &m.UpdatedBy); err != nil {
 			return nil, fmt.Errorf("scan secret meta: %w", err)
 		}
 		m.CreatedAt = parseTime(created)

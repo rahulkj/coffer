@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/rahulkj/coffer/internal/credtype"
 	"github.com/rahulkj/coffer/internal/paths"
 	"github.com/rahulkj/coffer/internal/rng"
 	"github.com/rahulkj/coffer/internal/store"
@@ -41,6 +42,13 @@ type generateRequest struct {
 	// value with a username and a value without one are different secrets,
 	// and which one you meant is not something to guess from the path.
 	Username string `json:"username,omitempty"`
+
+	// Type is the stored credential type. Empty means "password", or "user"
+	// when a username was given, which is what every existing caller gets.
+	// Only password and user can be minted: a certificate or an SSH key
+	// needs key material generated on the caller's machine, and this
+	// endpoint exists precisely so a value need never be sent to it.
+	Type string `json:"type,omitempty"`
 
 	// Note is stored alongside. An existing note is kept when this is empty
 	// — see handleGenerateSecret.
@@ -105,6 +113,37 @@ func (s *Server) handleGenerateSecret(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, acc.Reason)
 			return
 		}
+	}
+
+	// Resolve the type before doing anything with side effects. This
+	// endpoint mints a password; it cannot mint a certificate or an SSH key
+	// without key material crossing the wire, which is the one thing it
+	// exists to avoid. A caller asking for one gets an instruction rather
+	// than a password stored under a type that promises something else.
+	t := credtype.Password
+	if req.Username != "" {
+		t = credtype.User
+	}
+	if req.Type != "" {
+		parsed, err := credtype.Parse(req.Type)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		switch parsed {
+		case credtype.Password, credtype.User:
+			t = parsed
+		default:
+			writeError(w, http.StatusBadRequest,
+				"generate can only mint password or user credentials — "+
+					"create a "+string(parsed)+" with `keyring set --type "+string(parsed)+"`")
+			return
+		}
+	}
+	if t == credtype.Password && req.Username != "" {
+		writeError(w, http.StatusBadRequest,
+			"type password does not take a username — ask for type user to store a username+password bundle")
+		return
 	}
 
 	// Parse the alphabet before doing anything with side effects, so a
@@ -174,13 +213,17 @@ func (s *Server) handleGenerateSecret(w http.ResponseWriter, r *http.Request) {
 	}
 
 	stored := value
-	if req.Username != "" {
+	if t == credtype.User {
 		// A username means a credential, and a credential is two fields. With
 		// no username the value stays a bare string, so `keyring get <path>
 		// --raw` on a generated token hands back the token and not a JSON
 		// object with a `password` key inside it — the thing a token's
 		// consumer actually has to read.
-		blob, err := json.Marshal(map[string]string{"username": req.Username, "password": value})
+		fields := map[string]string{"password": value}
+		if req.Username != "" {
+			fields["username"] = req.Username
+		}
+		blob, err := json.Marshal(fields)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
@@ -200,6 +243,7 @@ func (s *Server) handleGenerateSecret(w http.ResponseWriter, r *http.Request) {
 	sec := &store.Secret{
 		SecretMeta: store.SecretMeta{
 			Path:  path,
+			Type:  string(t),
 			KeyID: s.ring.ActiveID(),
 			Note:  note,
 		},
@@ -235,6 +279,7 @@ func (s *Server) handleGenerateSecret(w http.ResponseWriter, r *http.Request) {
 	resp := generateResponse{
 		metaResponse: metaResponse{
 			Path:      sec.Path,
+			Type:      sec.Type,
 			Version:   sec.Version,
 			Note:      sec.Note,
 			CreatedAt: sec.CreatedAt,

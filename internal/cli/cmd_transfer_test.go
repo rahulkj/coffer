@@ -329,8 +329,8 @@ func TestImportValidatesTheWholeDocumentFirst(t *testing.T) {
 	}{
 		{
 			name:     "future version",
-			document: `{"version":2,"secrets":[{"path":"/tokens/good","value":"v"},{"path":"/tokens/ok","value":"v"}]}`,
-			want:     "version 2",
+			document: `{"version":3,"secrets":[{"path":"/tokens/good","value":"v"},{"path":"/tokens/ok","value":"v"}]}`,
+			want:     "version 3",
 		},
 		{
 			name:     "unusable path",

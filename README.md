@@ -334,6 +334,7 @@ Secrets:
   get        fetch a secret by path
   rm         delete a secret by path
   ls         list the secrets you can see
+  find       print the paths that match
   rotate     replace the value at an existing path
   export     write every secret you can read to one document
   import     write a document's secrets into the store
@@ -355,11 +356,17 @@ Administration:
 Per-command:
 
 * `get --raw` — the value only, with **no trailing newline**
-* `get --field value` — one field of a JSON document (metadata field, or, falling through to the stored value when that holds a JSON object, one of its keys)
+* `get --field value` / `get --key value` — one field of a JSON document or a
+  typed credential (metadata field first, then the stored value's own fields)
+* `get --quiet` — the value only, with no metadata footer
+* `get --versions N` — the last `N` versions, newest first
+* `set --type TYPE` — store a typed credential (`database`, `certificate`,
+  `s3`, `ssh`, …); see [Typed credentials](#typed-credentials)
 * `set --file ./pwd.txt` — read from a file instead of stdin
 * `set --force` — overwrite an existing path
 * `set --generate` — generate the value instead of supplying one, and print it
 * `ls --long` — version, key id and note
+* `ls --type TYPE` / `find --type TYPE` — only secrets of one type
 * `rm --if-exists` — exit `0` when the path is already gone
 * `audit --denied` / `--actor name` / `-f` — filter, or follow
 
@@ -379,9 +386,14 @@ the aliases a script actually types — `-L` (length), `-y` (force), `-u`,
 | `--if-exists` | `-e` | `--prefix` | `-P` | `--recursive` | `-r` |
 | `--actor` | `-a` | `--denied` | `-d` | `--limit` | `-l` |
 | `--out` | `-o` | `--env` | `-e` | `--key-id` | `-k` |
-| `--length` | `-L` | | | | |
+| `--length` | `-L` | `--key` | `-k` | `--type` | `-t` |
+| `--quiet` | `-q` | | | | |
 
-Context-dependent collisions: `-f` is `--field` in `set`/`get` but `--force` in `rm`/`users delete`; `-r` is `--raw` in `get`, `--recursive` in `ls`, `--role` in `users create/update`; `-p` is `--password` in `login`/`set`, `--new-password` in `users update`; `-e` is `--env` in `keygen`, `--enable` in `users update`, `--if-exists` in `rm`; `-d` is `--denied` in `audit`, `--disable` in `users update`.
+Context-dependent collisions: `-f` is `--field` in `set`/`get` but `--force` in `rm`/`users delete`; `-r` is `--raw` in `get`, `--recursive` in `ls`, `--role` in `users create/update`; `-p` is `--password` in `login`/`set`, `--new-password` in `users update`; `-e` is `--env` in `keygen`, `--enable` in `users update`, `--if-exists` in `rm`; `-d` is `--denied` in `audit`, `--disable` in `users update`; `-k` is `--key` in `get`, `--keep-server` in `logout`, `--key-id` in `keygen`.
+
+`--url` is a global alias for `--server` only **before** the sub-command.
+After it, `--url` belongs to the command, because `set --type database --url
+postgres://…` is a database URL. Use `--server` anywhere for the server URL.
 
 ### Generating passwords and tokens
 
@@ -513,20 +525,22 @@ keyring export --force > all-secrets.json                  # stdout, for a pipe
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "exported_at": "2026-10-05T04:50:38Z",
   "server": "https://coffer.example.com",
   "count": 3,
   "secrets": [
-    { "path": "/tokens/api", "value": "…", "note": "ingest token" }
+    { "path": "/tokens/api", "type": "password", "value": "…", "note": "ingest token" }
   ]
 }
 ```
 
-The document holds exactly the three things a `set` can write — `path`,
-`value`, `note` — and not the version, key id or timestamps, which are the
-server's to assign. Two exports of an unchanged store are byte-identical, so a
-backup is diffable and a diff means something.
+The document holds exactly the four things a `set` can write — `path`,
+`type`, `value`, `note` — and not the version, key id or timestamps, which are
+the server's to assign. Two exports of an unchanged store are byte-identical,
+so a backup is diffable and a diff means something. A version-1 document
+(written before types) is still accepted: its entries arrive untyped and the
+server infers each one's shape.
 
 Import is the restore:
 
@@ -568,9 +582,15 @@ secret you could read, and a copy of it is a copy of all of them.
 | Connection string | `set --value` | `keyring set /prod/db_url --value 'postgres://...'` |
 | SSH key | `set --file` | `keyring set /prod/ssh/id_rsa --file ~/.ssh/id_rsa` |
 | Binary / base64 | `set --value` with base64 | `keyring set /prod/blob --value "$(base64 < file.bin)"` |
+| Typed service credential | `set --type` | `keyring set /prod/db --type database --url postgres://app@db/app --password p` |
 
 The audit log records the path and outcome, never the value — so any of
 these are safe to fetch in scripts without leaking into logs.
+
+A type is a **label on the same one-string value model**, not a different
+storage format: `--type database` still writes one encrypted string, just one
+whose shape the server checked first. See
+[Typed credentials](#typed-credentials).
 
 **Optional-field secrets.** A path stores one value, but that value can be a
 small JSON object of named pieces, so one secret can carry a certificate
@@ -595,6 +615,90 @@ keyring get /services/app/db-admin --field username
 
 `set --field` and `--username`/`--password` are mutually exclusive with
 `--value`/`--file`/stdin — exactly one source per secret.
+
+### Typed credentials
+
+A type is **metadata, not a second encryption layer**. The value is sealed
+exactly as before; the type is a plaintext label that says what shape the
+sealed value has, so the server can validate a write and `ls`/`find` can tell
+you what a path holds without decrypting it.
+
+```sh
+keyring set /prod/db --type database \
+  --url 'postgres://app@db:5432/app' --username app --password 'db-pass'
+keyring set /prod/registry --type registry \
+  --url harbor.example.com --username robot --password "$HARBOR_TOKEN"
+keyring set /prod/s3 --type s3 \
+  --bucket backups --region eu-west-1 --access-key "$AK" --secret-key "$SK"
+keyring set /prod/ssh --type ssh \
+  --private-key @~/.ssh/id_ed25519 --public-key @~/.ssh/id_ed25519.pub
+
+keyring get /prod/db --key username          # app
+keyring get /prod/db --key password          # db-pass
+keyring get /prod/db --raw                   # the whole stored object
+keyring ls /prod --type database             # only database credentials
+keyring find /prod --type database --quiet   # one path per line, for scripts
+```
+
+| Type | Encoding | Fields |
+|---|---|---|
+| `value` | bare string | `value` |
+| `password` | bare string | `password` |
+| `user` | object | `username`, `password`, `password_hash` |
+| `json` | the document | any top-level key via `--key` |
+| `certificate` | object | `cert`, `key`, `ca` |
+| `ssh` | object | `private_key`, `public_key`, `public_key_fingerprint`, `comment` |
+| `rsa` | object | `private_key`, `public_key`, `public_key_fingerprint` |
+| `database` | object | `url`/`host`, `port`, `database`, `driver`, `username`, `password`, `sslmode` |
+| `registry` | object | `url`, `username`, `password`, `email` |
+| `s3` | object | `bucket`, `endpoint`, `region`, `access_key`, `secret_key`, `session_token` |
+| `aws` | object | `access_key`, `secret_key`, `session_token`, `region` |
+| `gcp` | object | `project_id`, `client_email`, `private_key`, `region` |
+| `azure` | object | `client_id`, `client_secret`, `tenant_id`, `subscription_id` |
+| `smtp` | object | `host`, `port`, `username`, `password`, `from` |
+| `ldap` | object | `url`, `bind_dn`, `password`, `base_dn` |
+| `redis` | object | `url`/`host`, `port`, `username`, `password` |
+| `kafka` | object | `brokers`, `username`, `password` |
+| `oauth` | object | `client_id`, `client_secret`, `token_url`, `scopes` |
+| `webhook` | object | `url`, `secret` |
+| `credential` | object | any named fields |
+
+Required fields are checked **before the value is encrypted**, so a
+`database` with no password is refused at the door rather than discovered by
+a deploy. Aliases are accepted on input and normalized on the way in
+(`--field user=app` becomes `username`, `--field certificate=…` becomes
+`cert`, `access_key_id` becomes `access_key`).
+
+**`--field` in typed mode** is a literal value, not a file path:
+
+```sh
+keyring set /prod/db --type database --host db --password p \
+  --field port=5432 --field database=app
+keyring set /prod/ssh --type ssh --field private_key=@id_ed25519   # @PATH reads a file
+cat key.pem | keyring set /prod/tls --type certificate --field key=@-  # @- reads stdin
+keyring set /x --type credential --field note=@@literal             # @@ escapes a literal @
+```
+
+Without `--type`, `--field name=path` keeps its original meaning: read each
+named file and store one JSON object.
+
+**Generating.** `set --type password --generate` mints a password;
+`set --type user --generate --username U` mints one and stores it with the
+username. No other type can be generated — a certificate or SSH key needs key
+material made on the caller's machine.
+
+**Version history.** Every write records the version it replaced in the same
+transaction as the live row:
+
+```sh
+keyring get /prod/db --versions 5          # the last five values, newest first
+keyring get /prod/db --versions 5 --key password --quiet
+```
+
+Deleting a path deletes its history too. A path that predates the type
+system is inferred on its first write (`user`, `certificate`, `s3`/`aws`,
+`oauth`, `json`, or `value`), and an untyped write still works exactly as it
+did before.
 
 ### Environment
 
@@ -685,7 +789,8 @@ cofferd -version        print version
 | `POST /api/v1/auth/logout` | revoke the presented token |
 | `GET /api/v1/auth/me` | identity and effective grants |
 | `GET`, `PUT`, `DELETE /api/v1/secrets/<path>` | read, write, delete |
-| `GET /api/v1/secrets?prefix=/` | list |
+| `GET /api/v1/secrets/<path>?versions=N` | the current value and its last `N` versions |
+| `GET /api/v1/secrets?prefix=/&type=database` | list, optionally narrowed to one type |
 | `POST /api/v1/secrets/generate` | **mint a password server-side and store it** |
 | `GET`, `POST /api/v1/users`, `PATCH`, `DELETE` on `/api/v1/users/{name}` | administration |
 | `GET /api/v1/audit` | the access log |
@@ -713,6 +818,7 @@ verb.
   "alphabet": "hex",         // readable | alnum | hex | base64
   "symbols": false,          // add -_=+.@
   "username": "",            // set it and the value is stored as a bundle
+  "type": "password",        // password or user only; inferred when absent
   "note": "",                // an existing note is kept when this is empty
   "reveal": false,           // return the value in the response — off by default
   "overwrite": false         // replace an existing value; 409 without it
@@ -735,7 +841,9 @@ Four properties worth knowing:
 
 Only passwords. The server does not generate certificates: a private key
 created next to the master key that opens every secret is a private key
-created in the worst available place.
+created in the worst available place. `type` may be `password` or `user`
+(and `user` with a `username`); anything else is refused with an instruction
+to create it with `keyring set --type`.
 
 There is **no bulk endpoint** — not for import, not for export. Both are N
 ordinary requests, each authorized on its own path and audited as
@@ -773,7 +881,27 @@ nonce         -- 12 bytes
 ciphertext    -- payload
 key_id        -- which master key wrapped this DEK
 path          -- the path, also as AAD
+type          -- plaintext label: value, password, database, certificate, ...
 ```
+
+The `type` column is metadata only. It is **not** encrypted, and it is not
+part of the AAD: it says what shape the sealed payload has so the server can
+validate a write and `ls`/`find` can report a path's kind without decrypting
+it. A row written before types existed reads back as `value`.
+
+Every write also appends a row to `secret_versions`, in the **same
+transaction** as the live row:
+
+```sql
+path, version, type, key_id, wrapped_dek, nonce, ciphertext, note, created_at, created_by
+```
+
+That table is a history of what each version *was*, not a pointer to the live
+row — a rotation replaces the live ciphertext, and a history that followed it
+would be a history of nothing. It is read only by an explicit version-history
+request (`get --versions N`), so keeping it costs storage and never slows a
+normal read. Deleting a path deletes its history, because a version for a path
+that no longer exists is a ghost, not a backup.
 
 Consequences worth knowing:
 
@@ -910,6 +1038,13 @@ export DATABASE_URL='postgres://coffer:change-me@db-host:5432/coffer?sslmode=req
 an unencrypted connection sends every token and every key-derivation input
 over the network in the clear.
 
+**Schema changes apply themselves.** `cofferd` runs `Migrate` on every boot:
+`CREATE TABLE IF NOT EXISTS` for a fresh database, plus the occasional
+additive `ALTER TABLE` (for example the `type` column) for one that predates a
+feature. There is no migration job and no migration table, so a rolling deploy
+needs no PreSync hook — and an old row takes the column default, which is
+what it was. Do not create the tables by hand; the process owns its schema.
+
 ### Building
 
 ```sh
@@ -967,6 +1102,7 @@ internal/cli/         command tree, config, HTTP client, rendering
 internal/crypto/      envelope encryption — the only place plaintext exists
 internal/paths/       path validation and prefix matching
 internal/auth/        Argon2id, password policy, token hashing
+internal/credtype/    credential type schemas: validation, encoding, inference
 internal/rng/         the CSPRNG draws behind generated credentials
 internal/store/       one SQL layer for Postgres and SQLite
 internal/server/      HTTP handlers, authz, bootstrap, audit

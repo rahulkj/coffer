@@ -8,8 +8,10 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 
+	"github.com/rahulkj/coffer/internal/credtype"
 	"github.com/rahulkj/coffer/internal/paths"
 )
 
@@ -17,6 +19,7 @@ import (
 // value. The type exists with no Value field on purpose — see cmdLs.
 type secretMeta struct {
 	Path      string `json:"path"`
+	Type      string `json:"type"`
 	Version   int    `json:"version"`
 	Note      string `json:"note,omitempty"`
 	CreatedAt string `json:"created_at"`
@@ -26,6 +29,7 @@ type secretMeta struct {
 
 type secretDoc struct {
 	Path      string `json:"path"`
+	Type      string `json:"type"`
 	Value     string `json:"value"`
 	Version   int    `json:"version"`
 	Note      string `json:"note,omitempty"`
@@ -33,6 +37,11 @@ type secretDoc struct {
 	CreatedAt string `json:"created_at"`
 	UpdatedAt string `json:"updated_at"`
 	UpdatedBy string `json:"updated_by"`
+}
+
+type secretVersionsDoc struct {
+	Path     string      `json:"path" yaml:"path"`
+	Versions []secretDoc `json:"versions" yaml:"versions"`
 }
 
 // ---------------------------------------------------------------------------
@@ -62,29 +71,54 @@ func cmdSet(fs *flag.FlagSet, args []string) error {
 		length   = fs.Int("length", 0, "characters to generate, with --generate (default 24, minimum 12, maximum 1024)")
 		alphabet = fs.String("alphabet", "", "character set for --generate: readable (default), alnum, hex, base64")
 		symbols  = fs.Bool("symbols", false, "add punctuation to the generated character set")
+		typ      = fs.String("type", "", "credential type: value, password, user, json, certificate, ssh, rsa, database, registry, s3, aws, gcp, azure, smtp, ldap, redis, kafka, oauth, webhook, credential")
 	)
 	fs.StringVar(value, "v", "", "same as --value")
 	fs.StringVar(file, "i", "", "same as --file (input file)")
 	fs.StringVar(note, "n", "", "same as --note")
 	fs.BoolVar(yes, "y", false, "same as --force (skip the prompt)")
 	fs.IntVar(length, "L", 0, "same as --length")
+	fs.StringVar(typ, "t", "", "same as --type")
 	fields := newMultiFlag()
-	fs.Var(fields, "field", "name=PATH, repeatable: store several PEM values as ONE JSON-object secret, e.g. --field cert=./cert.pem --field key=./key.pem --field ca=./ca.pem")
+	fs.Var(fields, "field", "name=PATH, repeatable: with no --type, store PEM files as ONE JSON-object secret; with --type, name=VALUE is literal and name=@PATH reads a file")
 	fs.Var(fields, "f", "same as --field")
 	username := fs.String("username", "", "part of stored credentials, paired with --password")
 	password := fs.String("password", "", "the password: paired with --username, or alone for a credential with no username")
 	fs.StringVar(username, "u", "", "same as --username")
 	fs.StringVar(password, "p", "", "same as --password")
+
+	// The dedicated typed flags. They exist because `--field url=...` is
+	// the general mechanism but a database credential is typed by a human
+	// at a shell, and `--url`, `--username`, `--password` is what that
+	// human expects to type.
+	tf := newTypeFields()
+	tf.register(fs)
+
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
 		return usagef("usage: keyring set <path> [--value V | --file F | --field name=path... | " +
-			"--username U --password P | --password P | --generate | stdin]")
+			"--username U --password P | --password P | --generate | stdin]\n" +
+			"       keyring set <path> --type database --url URL --username U --password P")
 	}
 	path, err := normalizeArgPath(fs.Arg(0))
 	if err != nil {
 		return err
+	}
+
+	// Typed set is a different command shape: several fields are the point,
+	// so the "exactly one source" rule below does not apply. Branch before
+	// it rather than weakening the rule for the legacy form.
+	if *typ != "" {
+		return setTyped(path, *typ, tf, fields.specs, typedSetOptions{
+			value: *value, file: *file, username: *username, password: *password,
+			note: *note, force: *yes, generate: *generate,
+			length: *length, alphabet: *alphabet, symbols: *symbols,
+		})
+	}
+	for _, name := range tf.given() {
+		return usagef("%s only applies with --type", name)
 	}
 
 	// Count the sources. More than one is a mistake in the invocation, not
@@ -233,6 +267,305 @@ func cmdSet(fs *flag.FlagSet, args []string) error {
 	return nil
 }
 
+// ---------------------------------------------------------------------------
+// typed set
+// ---------------------------------------------------------------------------
+
+// typeField is one dedicated flag that maps to a credential field.
+type typeField struct {
+	name string
+	ptr  *string
+	file bool
+}
+
+// typeFields holds the dedicated typed flags. They are registered even when
+// --type is absent so the flag set accepts them and the command can say
+// "only applies with --type" rather than "flag provided but not defined".
+type typeFields struct {
+	fields []typeField
+}
+
+func newTypeFields() *typeFields { return &typeFields{} }
+
+func (t *typeFields) add(fs *flag.FlagSet, name, usage string, file bool) {
+	p := new(string)
+	fs.StringVar(p, name, "", usage)
+	t.fields = append(t.fields, typeField{name: name, ptr: p, file: file})
+}
+
+func (t *typeFields) register(fs *flag.FlagSet) {
+	t.add(fs, "url", "URL of the service (database, registry, ...)", false)
+	t.add(fs, "host", "hostname, for a credential given as parts", false)
+	t.add(fs, "port", "port, for a credential given as parts", false)
+	t.add(fs, "database", "database name", false)
+	t.add(fs, "driver", "database driver or engine", false)
+	t.add(fs, "sslmode", "database TLS mode", false)
+	t.add(fs, "cert", "path to a certificate PEM", true)
+	t.add(fs, "key", "path to a private key PEM", true)
+	t.add(fs, "ca", "path to a CA certificate PEM", true)
+	t.add(fs, "private-key", "path to a private key (ssh/rsa)", true)
+	t.add(fs, "public-key", "path to a public key (ssh/rsa)", true)
+	t.add(fs, "access-key", "access key id (s3/aws)", false)
+	t.add(fs, "secret-key", "secret access key (s3/aws)", false)
+	t.add(fs, "session-token", "temporary session token (s3/aws)", false)
+	t.add(fs, "region", "region (s3/aws/gcp)", false)
+	t.add(fs, "bucket", "bucket name (s3)", false)
+	t.add(fs, "endpoint", "service endpoint (s3)", false)
+	t.add(fs, "email", "account email (registry)", false)
+}
+
+// given reports which dedicated flags were set, for the "only with --type"
+// refusal on the legacy path.
+func (t *typeFields) given() []string {
+	var out []string
+	for _, f := range t.fields {
+		if *f.ptr != "" {
+			out = append(out, "--"+f.name)
+		}
+	}
+	return out
+}
+
+// collect reads the dedicated flags into a field map. File-shaped flags are
+// paths to PEM material; a literal value for those is passed with --field,
+// where the @ convention makes the choice explicit.
+func (t *typeFields) collect() (map[string]string, error) {
+	out := map[string]string{}
+	for _, f := range t.fields {
+		if *f.ptr == "" {
+			continue
+		}
+		value := *f.ptr
+		if f.file {
+			raw, err := readTypedFile(value)
+			if err != nil {
+				return nil, fmt.Errorf("--%s: %w", f.name, err)
+			}
+			value = raw
+		}
+		// A flag is spelled with hyphens because that is what a shell
+		// user expects; a credential field is spelled with underscores
+		// because that is what the type schema (and CredHub) names it.
+		out[strings.ReplaceAll(f.name, "-", "_")] = value
+	}
+	return out, nil
+}
+
+// readTypedFile reads a path, or @PATH / @- for an explicit file or stdin.
+func readTypedFile(spec string) (string, error) {
+	path := spec
+	if strings.HasPrefix(spec, "@") {
+		path = strings.TrimPrefix(spec, "@")
+	}
+	if path == "-" {
+		raw, err := io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
+		if err != nil {
+			return "", fmt.Errorf("read stdin: %w", err)
+		}
+		return trimTrailingNewline(string(raw)), nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", path, err)
+	}
+	return trimTrailingNewline(string(raw)), nil
+}
+
+type typedSetOptions struct {
+	value    string
+	file     string
+	username string
+	password string
+	note     string
+	force    bool
+	generate bool
+	length   int
+	alphabet string
+	symbols  bool
+}
+
+// setTyped stores a credential whose shape is named by --type.
+//
+// The source rules are different from the legacy command on purpose. A
+// legacy `set` stores one string, so "exactly one source" is the safe rule.
+// A typed credential is several fields by definition, so the rule becomes
+// "every field named once, and the type decides which are required".
+func setTyped(path, typeName string, tf *typeFields, specs []string, o typedSetOptions) error {
+	t, err := credtype.Parse(typeName)
+	if err != nil {
+		return usagef("%v", err)
+	}
+	schema := credtype.MustLookup(t)
+
+	if !o.generate {
+		for name, given := range map[string]bool{
+			"--length": o.length != 0, "--alphabet": o.alphabet != "", "--symbols": o.symbols,
+		} {
+			if given {
+				return usagef("%s only applies with --generate", name)
+			}
+		}
+	}
+	if o.generate && t != credtype.Password && t != credtype.User {
+		return usagef("--generate can only make a password or user credential — "+
+			"for a %s, generate the material first and store it with --field", t)
+	}
+
+	fields, err := tf.collect()
+	if err != nil {
+		return err
+	}
+
+	// addField is deliberately strict about duplicates: `--password X
+	// --field password=Y` is two different values for one field, and
+	// silently picking one is how a script writes a credential nobody
+	// intended.
+	addField := func(name, value, source string) error {
+		if value == "" {
+			return nil
+		}
+		key, ok := schema.Field(name)
+		if !ok {
+			return usagef("%s sets %q, which is not a field of type %s — valid fields: %s",
+				source, name, t, strings.Join(schema.FieldNames(), ", "))
+		}
+		if _, dup := fields[key]; dup {
+			return usagef("field %q is given more than once (from %s and another source)", key, source)
+		}
+		fields[key] = value
+		return nil
+	}
+
+	// --value is the flat spelling. It maps to the one field a flat type
+	// has, so `--type password --value` is accepted as well as --password.
+	if o.value != "" || o.file != "" {
+		v := o.value
+		if o.file != "" {
+			raw, err := os.ReadFile(o.file)
+			if err != nil {
+				return fmt.Errorf("read %s: %w", o.file, err)
+			}
+			v = trimTrailingNewline(string(raw))
+		}
+		switch t {
+		case credtype.Value, credtype.JSON:
+			if err := addField("value", v, "--value/--file"); err != nil {
+				return err
+			}
+		case credtype.Password:
+			if err := addField("password", v, "--value/--file"); err != nil {
+				return err
+			}
+		default:
+			return usagef("--value/--file only applies to value, password and json — "+
+				"for type %s name the fields with --field or a dedicated flag", t)
+		}
+	}
+	if err := addField("username", o.username, "--username"); err != nil {
+		return err
+	}
+	if err := addField("password", o.password, "--password"); err != nil {
+		return err
+	}
+
+	// --field in typed mode is a literal unless it starts with @, where
+	// @PATH reads a file and @- reads stdin. @@ escapes a literal @. The
+	// old file-only meaning is unchanged when --type is absent.
+	for _, spec := range specs {
+		name, raw, ok := strings.Cut(spec, "=")
+		if !ok || name == "" {
+			return usagef("--field entries look like name=value or name=@path — got %q", spec)
+		}
+		value := raw
+		switch {
+		case strings.HasPrefix(raw, "@@"):
+			value = raw[1:]
+		case strings.HasPrefix(raw, "@"):
+			value, err = readTypedFile(raw)
+			if err != nil {
+				return err
+			}
+		}
+		if err := addField(name, value, "--field"); err != nil {
+			return err
+		}
+	}
+
+	var generated string
+	if o.generate {
+		opts, err := generationOptions(o.length, o.alphabet, o.symbols)
+		if err != nil {
+			return err
+		}
+		if t == credtype.User && fields["username"] == "" {
+			return usagef("--type user --generate needs --username — a generated password with no username is type password")
+		}
+		if _, has := fields["password"]; has {
+			return usagef("--generate makes the password, so it cannot be combined with --password or --field password=")
+		}
+		generated, err = generateValueForSet(opts)
+		if err != nil {
+			return err
+		}
+		fields["password"] = generated
+	}
+
+	// A typed value/password with no explicit source reads stdin, matching
+	// the untyped command. Structured types do not: there is no sensible
+	// single field to read, and guessing one would be worse than an error.
+	if !o.generate && len(fields) == 0 && (t == credtype.Value || t == credtype.Password || t == credtype.JSON) {
+		name := "value"
+		if t == credtype.Password {
+			name = "password"
+		}
+		got, source, err := readValue("", "")
+		if err != nil {
+			return err
+		}
+		fields[name] = got
+		_ = source
+	}
+
+	secret, err := schema.Encode(fields)
+	if err != nil {
+		return usagef("%v", err)
+	}
+
+	cfg, client, err := authedClient()
+	if err != nil {
+		return err
+	}
+	if _, err := confirmReplace(client, path, o.force, "overwrite an existing secret"); err != nil {
+		return err
+	}
+
+	saved, readable, err := putValue(client, path, string(t), secret, o.note)
+	if err != nil {
+		return explainSecretError(err, path, cfg.Server)
+	}
+	if generated != "" {
+		// The generated value goes to stdout, like `set --generate` and
+		// `passgen`: the person asked the tool to invent a credential and
+		// is about to need it.
+		out.Raw(generated)
+	}
+	if !readable {
+		out.Say("%s saved %s (version unknown — the server's acknowledgement was unreadable)",
+			green("✓"), bold(path))
+		return nil
+	}
+	out.Say("%s saved %s %s %s", green("✓"), bold(path),
+		dim(describeVersion(saved)), dim(string(t)))
+	if out.JSON {
+		// Re-emit the server's document rather than the synthesized one:
+		// a JSON consumer gets exactly what the server acknowledged.
+		if raw, err := json.Marshal(saved); err == nil {
+			out.Emit(raw, nil)
+		}
+	}
+	return nil
+}
+
 // readValue resolves the secret's value from a flag, a file, or stdin.
 //
 // It reports which source it used, because that is what an error message
@@ -353,24 +686,41 @@ func trimTrailingNewline(s string) string {
 // used as a credential.
 func cmdGet(fs *flag.FlagSet, args []string) error {
 	var (
-		raw   = fs.Bool("raw", false, "print only the value, with no trailing newline handling")
-		field = fs.String("field", "", "print only this field of the JSON document (e.g. value, key_id)")
+		raw      = fs.Bool("raw", false, "print only the value, with no trailing newline handling")
+		field    = fs.String("field", "", "print only this field of the JSON document (e.g. value, key_id)")
+		key      = fs.String("key", "", "print only this credential field (CredHub-style alias for --field)")
+		quiet    = fs.Bool("quiet", false, "suppress the metadata footer")
+		versions = fs.Int("versions", 0, "show up to N recent versions instead of only the current one")
 	)
 	fs.BoolVar(raw, "r", false, "same as --raw")
 	fs.StringVar(field, "f", "", "same as --field")
+	fs.StringVar(key, "k", "", "same as --key")
+	fs.BoolVar(quiet, "q", false, "same as --quiet")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return usagef("usage: keyring get <path> [--raw] [--field name]")
+		return usagef("usage: keyring get <path> [--raw] [--field name | --key name] [--quiet] [--versions N]")
+	}
+	if *field != "" && *key != "" {
+		return usagef("give --field or --key, not both — they name the same thing")
+	}
+	name := *field
+	if name == "" {
+		name = *key
 	}
 	path, err := normalizeArgPath(fs.Arg(0))
 	if err != nil {
 		return err
 	}
+	out.Quiet = out.Quiet || *quiet
 	cfg, client, err := authedClient()
 	if err != nil {
 		return err
+	}
+
+	if *versions > 0 {
+		return getVersions(client, cfg, path, name, *versions)
 	}
 
 	doc, err := fetchSecret(client, path)
@@ -378,77 +728,179 @@ func cmdGet(fs *flag.FlagSet, args []string) error {
 		return explainSecretError(err, path, cfg.Server)
 	}
 
-	switch {
-	case *field != "":
-		var m map[string]any
-		if err := json.Unmarshal(mustMarshal(doc), &m); err != nil {
-			return fmt.Errorf("decode response: %w", err)
+	if name != "" {
+		v, err := fieldFromDoc(doc, name)
+		if err != nil {
+			return err
 		}
-		v, ok := m[*field]
-		if ok {
-			out.Raw(fmt.Sprintf("%v", v))
-			break
-		}
-		// Fall through into the stored value. `keyring set p --field
-		// cert=cert.pem` stores the value as a JSON object so one path
-		// can carry several optional payloads (cert, key, ca).
-		var bundle map[string]any
-		if err := json.Unmarshal([]byte(doc.Value), &bundle); err != nil {
-			// Not a bundle. One case is still an answer rather than a
-			// failure: a secret whose whole value is a password is stored as
-			// a bare string, and asking for its `password` field should hand
-			// back that value. The alternative is a script that has to know
-			// which of the two shapes a given path was written in, and the
-			// answer to that is not knowable from the path.
-			if isBarePasswordField(*field, doc.Value) {
-				out.Raw(doc.Value)
-				break
-			}
-			return usagef("no field %q — not a top-level metadata field, and the stored value is not a JSON object with named fields", *field)
-		}
-		v, ok = bundle[*field]
-		if !ok {
-			// Naming the fields that DO exist turns a typo into a
-			// one-line fix instead of a trip to the docs. The list
-			// includes the bundle's own keys plus the metadata keys
-			// that always exist.
-			names := make([]string, 0, len(m)+len(bundle))
-			for k := range m {
-				names = append(names, k)
-			}
-			for k := range bundle {
-				names = append(names, k+" (in value)")
-			}
-			sortStrings(names)
-			return usagef("no field %q — available: %s", *field, strings.Join(names, ", "))
-		}
-		out.Raw(fmt.Sprintf("%v", v))
-	case out.JSON:
+		out.Raw(v)
+		return nil
+	}
+
+	if out.JSON {
 		out.Emit(mustMarshal(doc), nil)
-	default:
-		if *raw {
-			// --raw omits the trailing newline entirely, for values that
-			// are sensitive to one — a key, a certificate, something
-			// hashed exactly as given. Without it, `keyring get p --raw
-			// | sha256sum` and `sha256sum < file` disagree.
-			fmt.Print(doc.Value)
-			return nil
-		}
+	} else if *raw {
+		// --raw omits the trailing newline entirely, for values that are
+		// sensitive to one — a key, a certificate, something hashed exactly
+		// as given. Without it, `keyring get p --raw | sha256sum` and
+		// `sha256sum < file` disagree.
+		fmt.Print(doc.Value)
+		return nil
+	} else {
 		out.Raw(doc.Value)
 	}
 
 	// Metadata goes to stderr so it never lands in a redirected file, but
 	// only for a human. A JSON consumer already has it in the document.
 	// --field behaves like --raw: a single explicit value on stdout is the
-	// contract, so even on a terminal the version/keyid/updated footer
+	// contract, so even on a terminal the version/type/keyid/updated footer
 	// would be noise next to the answer (the footer quoted once read as
 	// part of the value when someone `read` it / another value parsed it
 	// out of a captured log).
-	if !out.JSON && *field == "" && (doc.KeyID != "" || doc.Version > 0) {
-		out.Say("%s version %d, key %s, updated %s by %s",
-			dim("·"), doc.Version, doc.KeyID, utcStamp(doc.UpdatedAt), doc.UpdatedBy)
+	if !out.JSON && name == "" && (doc.KeyID != "" || doc.Version > 0) {
+		out.Say("%s version %d, %s, key %s, updated %s by %s",
+			dim("·"), doc.Version, dash(doc.Type), doc.KeyID, utcStamp(doc.UpdatedAt), doc.UpdatedBy)
 	}
 	return nil
+}
+
+// getVersions prints a path's history, newest first.
+//
+// The values are the output and the headers are commentary, so the values go
+// to stdout and every header goes to stderr — the same split `get` uses, and
+// for the same reason: `keyring get p --versions 5 --quiet > file` must be a
+// file of values, not a file with prose in the middle of it.
+func getVersions(client *Client, cfg Config, path, name string, limit int) error {
+	q := url.Values{}
+	q.Set("versions", strconv.Itoa(limit))
+	raw, err := client.Get("/api/v1/secrets/"+escapePath(path), q)
+	if err != nil {
+		return explainSecretError(err, path, cfg.Server)
+	}
+	var payload secretVersionsDoc
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return fmt.Errorf("could not read the server's response: %w", err)
+	}
+	if out.JSON {
+		out.Emit(raw, nil)
+		return nil
+	}
+	if len(payload.Versions) == 0 {
+		return fmt.Errorf("no versions of %s were returned", path)
+	}
+	for _, v := range payload.Versions {
+		if name != "" {
+			got, err := fieldFromDoc(v, name)
+			if err != nil {
+				return err
+			}
+			out.Raw(got)
+			continue
+		}
+		out.Say("%s version %d, %s, updated %s by %s",
+			dim("·"), v.Version, dash(v.Type), utcStamp(v.UpdatedAt), dash(v.UpdatedBy))
+		out.Raw(v.Value)
+	}
+	return nil
+}
+
+// fieldFromDoc resolves one field of a secret, metadata first.
+//
+// The metadata names (path, version, key_id, ...) are properties of the
+// secret; the credential's own fields live inside the value, and which ones
+// exist depends on the type. Reading the type here is what makes
+// `--field password` work the same whether the path holds a bare password, a
+// username/password bundle or a `database` credential.
+func fieldFromDoc(doc secretDoc, field string) (string, error) {
+	var meta map[string]any
+	if err := json.Unmarshal(mustMarshal(doc), &meta); err != nil {
+		return "", fmt.Errorf("decode response: %w", err)
+	}
+	if v, ok := meta[field]; ok {
+		return fmt.Sprintf("%v", v), nil
+	}
+
+	if doc.Type != "" {
+		if t, err := credtype.Parse(doc.Type); err == nil {
+			schema := credtype.MustLookup(t)
+			v, ok, err := schema.FieldValue(doc.Value, field)
+			if err != nil {
+				return "", usagef("%v", err)
+			}
+			if ok {
+				return v, nil
+			}
+			// A value written before the type system, or by a caller that
+			// named the type but not this field, may still be a JSON object
+			// with keys the schema does not know about. Reading a field that
+			// is actually there is never the wrong answer.
+			if v, ok := rawJSONField(doc.Value, field); ok {
+				return v, nil
+			}
+			if isBarePasswordField(field, doc.Value) {
+				return doc.Value, nil
+			}
+			return "", noFieldError(field, doc, schema)
+		}
+	}
+
+	// No type, or a type this build does not know: fall back to the
+	// historical shape. `keyring set p --field cert=cert.pem` stores a JSON
+	// object; a bare password is a string with no fields at all.
+	var bundle map[string]any
+	if err := json.Unmarshal([]byte(doc.Value), &bundle); err == nil {
+		if v, ok := bundle[field]; ok {
+			return fmt.Sprintf("%v", v), nil
+		}
+		names := make([]string, 0, len(meta)+len(bundle))
+		for k := range meta {
+			names = append(names, k)
+		}
+		for k := range bundle {
+			names = append(names, k+" (in value)")
+		}
+		sortStrings(names)
+		return "", usagef("no field %q — available: %s", field, strings.Join(names, ", "))
+	}
+	if isBarePasswordField(field, doc.Value) {
+		return doc.Value, nil
+	}
+	return "", usagef("no field %q — not a top-level metadata field, and the stored value is not a JSON object with named fields", field)
+}
+
+// rawJSONField reads a top-level key from a stored JSON object, without
+// consulting a schema. It is the escape hatch that keeps `--field` honest:
+// whatever is actually stored under that name is what the caller asked for.
+func rawJSONField(stored, field string) (string, bool) {
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(stored), &obj); err != nil {
+		return "", false
+	}
+	v, ok := obj[field]
+	if !ok {
+		return "", false
+	}
+	return fmt.Sprintf("%v", v), true
+}
+
+// noFieldError names the fields that do exist, so a typo is a one-line fix
+// instead of a trip to the docs.
+func noFieldError(field string, doc secretDoc, schema credtype.Schema) error {
+	var meta map[string]any
+	_ = json.Unmarshal(mustMarshal(doc), &meta)
+	names := make([]string, 0, len(meta))
+	for k := range meta {
+		names = append(names, k)
+	}
+	// A flat type has one field and it is the value itself; listing
+	// "value (in value)" beside the metadata's own "value" is noise.
+	if schema.Kind != credtype.Flat {
+		for _, k := range schema.FieldNamesIn(doc.Value) {
+			names = append(names, k+" (in value)")
+		}
+	}
+	sortStrings(names)
+	return usagef("no field %q — available: %s", field, strings.Join(names, ", "))
 }
 
 // fetchSecret retrieves one secret, returning a typed error for a miss.
@@ -552,15 +1004,17 @@ func cmdLs(fs *flag.FlagSet, args []string) error {
 		prefix    = fs.String("prefix", "", "prefix to list under (default: the positional argument, else /)")
 		recursive = fs.Bool("recursive", true, "descend into sub-prefixes")
 		long      = fs.Bool("l", false, "show version, key id and note")
+		typeName  = fs.String("type", "", "only show secrets of this type")
 	)
 	fs.StringVar(prefix, "P", "", "same as --prefix")
 	fs.BoolVar(recursive, "r", true, "same as --recursive")
 	fs.BoolVar(recursive, "R", true, "same as --recursive")
+	fs.StringVar(typeName, "t", "", "same as --type")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() > 1 {
-		return usagef("usage: keyring ls [prefix] [--recursive] [--l]")
+		return usagef("usage: keyring ls [prefix] [--recursive] [--type T] [--l]")
 	}
 
 	p := *prefix
@@ -594,6 +1048,13 @@ func cmdLs(fs *flag.FlagSet, args []string) error {
 		// subtree when this is set.
 		q.Set("recursive", "true")
 	}
+	if *typeName != "" {
+		t, err := credtype.Parse(*typeName)
+		if err != nil {
+			return usagef("%v", err)
+		}
+		q.Set("type", string(t))
+	}
 	raw, err := client.Get("/api/v1/secrets", q)
 	if err != nil {
 		return explainSecretError(err, normalized, cfg.Server)
@@ -612,12 +1073,12 @@ func cmdLs(fs *flag.FlagSet, args []string) error {
 		return nil
 	}
 
-	t := NewTable("PATH", "VER", "UPDATED", "BY")
+	t := NewTable("PATH", "TYPE", "VER", "UPDATED", "BY")
 	t.Noun = "secrets"
-	t.Right = []int{1}
+	t.Right = []int{2}
 	t.Empty = noResultsMessage(normalized)
 	for _, s := range payload.Secrets {
-		t.Add(s.Path, fmt.Sprint(s.Version), utcStamp(s.UpdatedAt), dash(s.UpdatedBy))
+		t.Add(s.Path, dash(s.Type), fmt.Sprint(s.Version), utcStamp(s.UpdatedAt), dash(s.UpdatedBy))
 	}
 	out.Emit(raw, t)
 

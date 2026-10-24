@@ -285,6 +285,138 @@ func TestSecretLifecycle(t *testing.T) {
 	}
 }
 
+// Typed credentials are validated on the way in, carry their type back out,
+// and are filterable in a listing. The type is metadata, so the value still
+// round-trips byte-for-byte.
+func TestTypedSecretLifecycle(t *testing.T) {
+	_, ts := newTestServer(t)
+	c := &client{t: t, base: ts.URL}
+	c.token = c.login("admin", "correct-horse-battery-staple")
+
+	value := `{"url":"postgres://app:pass@db:5432/app","username":"app","password":"pass"}`
+	resp, body := c.do("PUT", "/api/v1/secrets/prod/database",
+		map[string]string{"value": value, "type": "database"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT typed = %d, body %v", resp.StatusCode, body)
+	}
+	if body["type"] != "database" {
+		t.Errorf("PUT response type = %v, want database", body["type"])
+	}
+
+	resp, body = c.do("GET", "/api/v1/secrets/prod/database", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET typed = %d, body %v", resp.StatusCode, body)
+	}
+	if body["type"] != "database" {
+		t.Errorf("GET type = %v, want database", body["type"])
+	}
+	if body["value"] != value {
+		t.Errorf("value did not round-trip: %v", body["value"])
+	}
+
+	// An explicit type is held to its schema: a database with no password is
+	// a mistake, refused before it is stored.
+	resp, body = c.do("PUT", "/api/v1/secrets/prod/broken",
+		map[string]string{"value": `{"url":"postgres://db/app"}`, "type": "database"})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("PUT incomplete database = %d, want 400 (body %v)", resp.StatusCode, body)
+	}
+	errObj, _ := body["error"].(map[string]any)
+	msg, _ := errObj["message"].(string)
+	if !strings.Contains(msg, "password") {
+		t.Errorf("error = %q, want it to name the missing password", msg)
+	}
+
+	// An unknown type is a bad request, not a silent `value`.
+	resp, body = c.do("PUT", "/api/v1/secrets/prod/nonsense",
+		map[string]string{"value": "x", "type": "not-a-type"})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("PUT unknown type = %d, want 400 (body %v)", resp.StatusCode, body)
+	}
+
+	// An untyped legacy bundle is inferred for display, and still writable
+	// even with a field the inferred schema does not name.
+	resp, body = c.do("PUT", "/api/v1/secrets/prod/legacy",
+		map[string]string{"value": `{"username":"app","password":"p","tenant":"acme"}`})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT legacy = %d, body %v", resp.StatusCode, body)
+	}
+	if body["type"] != "user" {
+		t.Errorf("inferred type = %v, want user", body["type"])
+	}
+
+	// The listing can be narrowed by type.
+	resp, body = c.do("GET", "/api/v1/secrets?prefix=/&type=database", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("LIST type=database = %d, body %v", resp.StatusCode, body)
+	}
+	secs, _ := body["secrets"].([]any)
+	if len(secs) != 1 {
+		t.Fatalf("typed list returned %d secrets, want 1: %v", len(secs), secs)
+	}
+	if got := secs[0].(map[string]any)["path"]; got != "/prod/database" {
+		t.Errorf("typed list path = %v, want /prod/database", got)
+	}
+	if resp, _ := c.do("GET", "/api/v1/secrets?prefix=/&type=nonsense", nil); resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("LIST unknown type = %d, want 400", resp.StatusCode)
+	}
+}
+
+// Version history is a query on the read route, so it cannot shadow a real
+// path and is gated by the same read grant.
+func TestSecretVersions(t *testing.T) {
+	_, ts := newTestServer(t)
+	c := &client{t: t, base: ts.URL}
+	c.token = c.login("admin", "correct-horse-battery-staple")
+
+	for _, v := range []string{"one", "two", "three"} {
+		if resp, body := c.do("PUT", "/api/v1/secrets/tokens/api",
+			map[string]string{"value": v, "type": "password"}); resp.StatusCode != http.StatusOK {
+			t.Fatalf("PUT %s = %d, body %v", v, resp.StatusCode, body)
+		}
+	}
+
+	resp, body := c.do("GET", "/api/v1/secrets/tokens/api?versions=2", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET versions = %d, body %v", resp.StatusCode, body)
+	}
+	if body["path"] != "/tokens/api" {
+		t.Errorf("path = %v", body["path"])
+	}
+	versions, _ := body["versions"].([]any)
+	if len(versions) != 2 {
+		t.Fatalf("versions = %d, want 2", len(versions))
+	}
+	if got := versions[0].(map[string]any)["value"]; got != "three" {
+		t.Errorf("newest value = %v, want three", got)
+	}
+	if got := versions[1].(map[string]any)["value"]; got != "two" {
+		t.Errorf("second value = %v, want two", got)
+	}
+
+	// A bad limit is a bad request; a missing path is still a 404.
+	if resp, _ := c.do("GET", "/api/v1/secrets/tokens/api?versions=zero", nil); resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("versions=zero = %d, want 400", resp.StatusCode)
+	}
+	if resp, _ := c.do("GET", "/api/v1/secrets/absent?versions=5", nil); resp.StatusCode != http.StatusNotFound {
+		t.Errorf("versions on a missing path = %d, want 404", resp.StatusCode)
+	}
+
+	// Deleting the secret deletes the history, so a re-created path starts
+	// clean rather than inheriting an unrelated past.
+	if resp, _ := c.do("DELETE", "/api/v1/secrets/tokens/api", nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE = %d", resp.StatusCode)
+	}
+	if resp, body := c.do("PUT", "/api/v1/secrets/tokens/api", map[string]string{"value": "new"}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT after delete = %d, body %v", resp.StatusCode, body)
+	}
+	_, body = c.do("GET", "/api/v1/secrets/tokens/api?versions=10", nil)
+	versions, _ = body["versions"].([]any)
+	if len(versions) != 1 {
+		t.Errorf("history after delete+create has %d entries, want 1: %v", len(versions), versions)
+	}
+}
+
 // A non-admin with a read-only grant must be refused a write, and the
 // refusal must name the grant that decided it.
 func TestGrantEnforcementOverHTTP(t *testing.T) {

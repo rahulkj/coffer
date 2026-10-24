@@ -18,6 +18,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/rahulkj/coffer/internal/credtype"
 )
 
 // ---------------------------------------------------------------------------
@@ -559,7 +561,7 @@ func cmdCertgen(fs *flag.FlagSet, args []string) error {
 		if err != nil {
 			return err
 		}
-		if _, _, err := storeValueAt(path, bundle, "", false); err != nil {
+		if _, _, err := storeValueAt(path, string(credtype.Certificate), bundle, "", false); err != nil {
 			return err
 		}
 	}
