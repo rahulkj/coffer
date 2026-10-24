@@ -226,7 +226,7 @@ func (s *Server) handleGetSecret(w http.ResponseWriter, r *http.Request) {
 	sec, err := s.store.GetSecret(r.Context(), path)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "secret not found or not accessible (access denied): "+path)
+			writeError(w, http.StatusNotFound, "secret not found or not accessible: "+path)
 			return
 		}
 		s.log.Error("get secret failed", "err", err, "path", path)
@@ -329,7 +329,7 @@ func (s *Server) handleDeleteSecret(w http.ResponseWriter, r *http.Request) {
 
 	if err := s.store.DeleteSecret(r.Context(), path); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "secret not found or not accessible (access denied): "+path)
+			writeError(w, http.StatusNotFound, "secret not found or not accessible: "+path)
 			return
 		}
 		s.log.Error("delete secret failed", "err", err, "path", path)

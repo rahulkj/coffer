@@ -420,7 +420,7 @@ func TestRotateRefusesAMissingPath(t *testing.T) {
 	if !strings.Contains(stderr, "passgen") {
 		t.Errorf("stderr = %q, want it to name the command that creates a value", stderr)
 	}
-	if _, _, stderr := e.run("get", "/tokens/typo"); !strings.Contains(stderr, "secret not found or not accessible (access denied)") {
+	if _, _, stderr := e.run("get", "/tokens/typo"); !strings.Contains(stderr, "secret not found or not accessible") {
 		t.Errorf("the refused rotate created the secret: %q", stderr)
 	}
 }

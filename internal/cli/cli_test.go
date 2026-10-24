@@ -467,7 +467,7 @@ func TestFullLifecycle(t *testing.T) {
 	if code != 1 {
 		t.Errorf("get after delete = exit %d, want 1", code)
 	}
-	if !strings.Contains(stderr, "secret not found or not accessible (access denied)") {
+	if !strings.Contains(stderr, "secret not found or not accessible") {
 		t.Errorf("get after delete stderr = %q, want it to say the path is missing", stderr)
 	}
 
