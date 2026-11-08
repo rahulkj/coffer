@@ -311,7 +311,12 @@ keyring users grant bob   --grant /:read               # everything, no writes
 | Role | Can do |
 |---|---|
 | `admin` | everything: users, grants, audit, all secrets |
-| `user` | only what their grants allow |
+| `user` | what their grants allow, plus their private `/users/<name>` home |
+
+Every non-admin has an implicit read/write grant on `/users/<username>` (or
+`/users/<user-id>` for a username that is not a valid path segment). It is
+their namespace alone; no other non-admin can see it. `keyring whoami` shows
+it, and `COFFER_PERSONAL_NAMESPACE=false` disables it.
 
 ---
 
@@ -325,6 +330,7 @@ Sessions:
   logout     revoke the stored session
   whoami     who am I, and what am I granted
   status     server health and this client's configuration
+  metrics    print the server's Prometheus metrics
   keygen     generate a master encryption key
   passgen    generate a password or a token
   certgen    generate a self-signed certificate
@@ -706,6 +712,7 @@ did before.
 |---|---|
 | `COFFER_SERVER` | server URL (overrides the config file) |
 | `COFFER_TOKEN` | bearer token, instead of logging in |
+| `COFFER_METRICS_TOKEN` | scrape token for `keyring metrics`, instead of a session |
 | `COFFER_USERNAME` / `COFFER_PASSWORD` | for `login`, skipping the prompt |
 | `COFFER_CONFIG` | config file path |
 | `COFFER_JSON=1` | same as `--json` |
@@ -780,6 +787,10 @@ cofferd -version        print version
 | `COFFER_ADMIN_USERNAME` | `admin` | bootstrap admin username |
 | `COFFER_ADMIN_PASSWORD` | generated | used **only** when the users table is empty |
 | `COFFER_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
+| `COFFER_TRUSTED_PROXIES` | — | CIDRs allowed to set `X-Forwarded-For`; unset trusts none |
+| `COFFER_METRICS_TOKEN` | — | bearer token accepted by `GET /metrics`; unset = admin session only |
+| `COFFER_LOGIN_RATE` | `10` | login attempts per minute per client address |
+| `COFFER_PERSONAL_NAMESPACE` | `true` | give every non-admin `/users/<name>` read/write; `false` disables |
 
 ### Endpoints
 
@@ -796,6 +807,8 @@ cofferd -version        print version
 | `GET /api/v1/audit` | the access log |
 | `GET /healthz` | liveness — **does not touch the database** |
 | `GET /readyz` | readiness — **pings the database** |
+| `GET /docs` | embedded HTTP API reference (Markdown) |
+| `GET /metrics` | Prometheus text; admin session or `COFFER_METRICS_TOKEN` |
 
 Two probes, not one, and the difference matters: a Postgres blip must **drain
 traffic, not restart pods**. Restarting cannot fix an unreachable database,
@@ -982,19 +995,43 @@ Other properties:
   an attacker controls the target of.
 * **`readOnlyRootFilesystem: true`** in the deployment — with
   `COFFER_DB_DRIVER=postgres` nothing is written at runtime.
+* **SQLite files are private.** The database, WAL and SHM files are chmod
+  `0600`, the parent directory `0700`, and `secure_delete` zeroes freed pages.
+* **An all-zero master key is refused at boot**, so a placeholder Secret
+  cannot silently encrypt under a key with no entropy.
+* **Request ids and structured logs.** Every response carries `X-Request-ID`;
+  one JSON log line per request records method, route pattern, status,
+  duration, peer address and (after auth) the user. Query strings and bodies
+  are never logged, so `?value=` cannot put a secret in the log.
+* **Prometheus metrics** at `GET /metrics`, admin-only unless
+  `COFFER_METRICS_TOKEN` is set. Labels use route patterns, never concrete
+  paths or usernames, so metrics cannot enumerate secrets or accounts.
+* **Proxies are opt-in.** `X-Forwarded-For` is honored only from a peer in
+  `COFFER_TRUSTED_PROXIES`; otherwise a caller could choose the address in the
+  audit log and the login rate-limit bucket.
+* **Login is rate limited** per client address (`COFFER_LOGIN_RATE`, default
+  10/minute) before any Argon2 work, and `429` answers carry `Retry-After`.
 
-### Tenant isolation: grants, not accounts
+### Tenant isolation: grants plus a private home
 
-Coffer is **not** multi-tenant in the SaaS sense of per-customer accounts on
-separate data sets. Every user shares one path tree (`/alice/...`,
-`/bob/...`), and access control is a per-user set of **prefix grants**:
-`alice` with `/alice:read,write` cannot read, write, delete or list any path
-outside `/alice`. Server-side — `authorize` runs on every path-bearing
-handler, so a guessed path is still a denied one, and the audit log records
-even denied attempts. Listings are intersected with the caller's grants in
-SQL, never "fetch everything, filter in the UI". Only `admin` accounts
-bypass grants, and user management and the audit log itself are
-admin-only.
+Every user shares one path tree, and access control is a per-user set of
+**prefix grants**. On top of that, each non-admin gets an implicit
+`read,write` grant on `/users/<username>` (or `/users/<user-id>` when the
+username contains a character path segments do not allow). That home is
+theirs alone: `bob` cannot read, write, delete or list `/users/alice`, even
+by guessing the path. `keyring whoami` prints the home it was assigned.
+An explicit admin grant on the exact same prefix replaces the implicit one,
+so an operator can still narrow it; `COFFER_PERSONAL_NAMESPACE=false` turns
+the feature off entirely.
+
+Shared team data still works the documented way: `alice` with
+`/team_a:read,write` sees `/team_a`, and a narrower grant
+`/team_a/internal:read` carves out a read-only subtree. `authorize` runs on
+every path-bearing handler, so a guessed path is still a denied one, and the
+audit log records even denied attempts. Listings are intersected with the
+caller's grants in SQL, never "fetch everything, filter in the UI". Only
+`admin` accounts bypass grants, and user management and the audit log itself
+are admin-only.
 
 If you need stronger isolation (separate databases, separate master keys
 per team, no shared path tree at all), run two `cofferd` instances — one

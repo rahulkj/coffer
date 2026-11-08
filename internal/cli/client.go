@@ -164,6 +164,43 @@ func (c *Client) Get(path string, query url.Values) (json.RawMessage, error) {
 	return c.raw(http.MethodGet, path, nil)
 }
 
+// GetText performs a GET and returns the body verbatim.
+//
+// It exists for /metrics, which is Prometheus text rather than the JSON
+// envelope every other endpoint uses. Error bodies are still decoded as the
+// normal JSON envelope, so a 401 or 403 reads the same as elsewhere.
+func (c *Client) GetText(path string) ([]byte, error) {
+	if c.BaseURL == "" {
+		return nil, fmt.Errorf(
+			"no server configured — set one with `keyring login --server https://coffer.example.com` " +
+				"or the COFFER_SERVER environment variable")
+	}
+	req, err := http.NewRequest(http.MethodGet, c.BaseURL+path, nil)
+	if err != nil {
+		return nil, fmt.Errorf("build request: %w", err)
+	}
+	req.Header.Set("Accept", "text/plain")
+	req.Header.Set("User-Agent", "keyring/"+version)
+	if c.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.Token)
+	}
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, describeTransportError(err, c.BaseURL)
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
+	}
+	if resp.StatusCode >= 400 {
+		return nil, decodeAPIError(resp.StatusCode, path, raw)
+	}
+	return raw, nil
+}
+
 // Post performs a POST.
 func (c *Client) Post(path string, body any) (json.RawMessage, error) {
 	return c.raw(http.MethodPost, path, body)

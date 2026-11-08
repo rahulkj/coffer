@@ -129,6 +129,20 @@ func decodeKey(b64 string) ([]byte, error) {
 	if len(decoded) != KeySize {
 		return nil, fmt.Errorf("%w (got %d bytes; base64 of 32 bytes is 44 characters)", ErrKeySize, len(decoded))
 	}
+	// An all-zero key is what a placeholder, an uninitialised buffer or a
+	// truncated Kubernetes Secret produces. It has no entropy and encrypts
+	// nothing; accepting it would make the deployment look healthy while
+	// every ciphertext was effectively public. Refuse it at boot.
+	allZero := true
+	for _, b := range decoded {
+		if b != 0 {
+			allZero = false
+			break
+		}
+	}
+	if allZero {
+		return nil, errors.New("key is all zero bytes — generate one with `keyring keygen`")
+	}
 	return decoded, nil
 }
 

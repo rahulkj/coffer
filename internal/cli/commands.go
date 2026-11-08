@@ -50,6 +50,10 @@ var commands = []command{
 	{"status", "server health and this client's configuration", cmdStatus, false, []string{
 		"keyring status",
 	}},
+	{"metrics", "print the server's Prometheus metrics", cmdMetrics, true, []string{
+		"keyring metrics",
+		"keyring metrics | grep '^coffer_http_requests_total'",
+	}},
 
 	{"set", "save a secret at a path", cmdSet, false, []string{
 		"keyring set services/api/db/password            # reads stdin",
@@ -280,6 +284,7 @@ func usage() {
 	fmt.Println(bold("Environment:"))
 	fmt.Println("  COFFER_SERVER    server URL (overrides the stored one)")
 	fmt.Println("  COFFER_TOKEN     bearer token, instead of logging in")
+	fmt.Println("  COFFER_METRICS_TOKEN  scrape token for `metrics`, instead of a session")
 	fmt.Println("  COFFER_USERNAME  username for `login`, to skip the prompt")
 	fmt.Println("  COFFER_PASSWORD  password for `login`, to skip the prompt")
 	fmt.Println("  COFFER_CONFIG    path to the config file")

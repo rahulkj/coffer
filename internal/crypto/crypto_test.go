@@ -350,3 +350,12 @@ func TestAADLengthPrefixing(t *testing.T) {
 		t.Error("aad does not distinguish key ids")
 	}
 }
+
+// An all-zero key comes from a placeholder or an uninitialised Secret. It has
+// no entropy, so the server must refuse to start rather than encrypt under it.
+func TestNewRingRejectsAllZeroKey(t *testing.T) {
+	zero := base64.StdEncoding.EncodeToString(make([]byte, KeySize))
+	if _, err := NewRing("k1", zero, nil); err == nil {
+		t.Fatal("NewRing accepted an all-zero key")
+	}
+}

@@ -103,13 +103,13 @@ func (s *Server) handleGenerateSecret(w http.ResponseWriter, r *http.Request) {
 
 	u, acc := s.check(r.Context(), ActionWrite, path)
 	if !acc.Allowed {
-		s.auditSecret(r.Context(), "secret.rotate", u, path, clientIP(r), "deny")
+		s.auditSecret(r.Context(), "secret.rotate", u, path, s.clientIP(r), "deny")
 		writeError(w, http.StatusForbidden, acc.Reason)
 		return
 	}
 	if req.Reveal {
 		if _, acc := s.check(r.Context(), ActionRead, path); !acc.Allowed {
-			s.auditSecret(r.Context(), "secret.read", u, path, clientIP(r), "deny")
+			s.auditSecret(r.Context(), "secret.read", u, path, s.clientIP(r), "deny")
 			writeError(w, http.StatusForbidden, acc.Reason)
 			return
 		}
@@ -164,7 +164,7 @@ func (s *Server) handleGenerateSecret(w http.ResponseWriter, r *http.Request) {
 		if !req.Overwrite {
 			// The refusal names what is in the way, so the fix is one flag
 			// rather than an investigation. It does NOT include the value.
-			s.auditSecret(r.Context(), "secret.rotate", u, path, clientIP(r), "deny")
+			s.auditSecret(r.Context(), "secret.rotate", u, path, s.clientIP(r), "deny")
 			writeError(w, http.StatusConflict,
 				"a value already exists at "+path+
 					" (version "+strconv.Itoa(existing.Version)+", updated "+existing.UpdatedAt.Format(time.RFC3339)+
@@ -265,7 +265,7 @@ func (s *Server) handleGenerateSecret(w http.ResponseWriter, r *http.Request) {
 	if rotating {
 		action = "secret.rotate"
 	}
-	s.auditSecret(r.Context(), action, u, path, clientIP(r), "allow")
+	s.auditSecret(r.Context(), action, u, path, s.clientIP(r), "allow")
 
 	// A disclosed value is a read, and is logged as one. The generate entry
 	// above cannot be read as "nobody ever learned this value": a mint whose
@@ -273,7 +273,7 @@ func (s *Server) handleGenerateSecret(w http.ResponseWriter, r *http.Request) {
 	// same line in the log otherwise, and the difference is the whole point
 	// of a secrets audit.
 	if req.Reveal {
-		s.auditSecret(r.Context(), "secret.read", u, path, clientIP(r), "allow")
+		s.auditSecret(r.Context(), "secret.read", u, path, s.clientIP(r), "allow")
 	}
 
 	resp := generateResponse{

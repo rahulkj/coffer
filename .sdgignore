@@ -1,0 +1,14 @@
+# Deliberate false positives for the sensitive-data guard.
+#
+# The HTTP API reference is the same document in three tracked locations. Its
+# request examples use obviously fake credentials ("correct-horse-battery-staple",
+# "base64url-opaque-token", "new-…") to show the wire shape, and
+# internal/docs/docs_test.go keeps the embedded copy byte-identical to the root.
+API.md
+docs/API.md
+internal/docs/api.md
+
+# The hardening tests assert on fixed fake passwords and on documentation-range
+# and private-space example addresses. None of it is a real credential or a
+# customer-identifying address.
+internal/server/hardening_test.go

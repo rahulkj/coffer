@@ -1,14 +1,16 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -16,6 +18,8 @@ import (
 
 	"github.com/rahulkj/coffer/internal/auth"
 	"github.com/rahulkj/coffer/internal/crypto"
+	"github.com/rahulkj/coffer/internal/docs"
+	"github.com/rahulkj/coffer/internal/metrics"
 	"github.com/rahulkj/coffer/internal/paths"
 	"github.com/rahulkj/coffer/internal/store"
 )
@@ -37,16 +41,34 @@ type Config struct {
 	// InsecureCookies sets Secure=false on the session cookie. Only for
 	// local development over plain HTTP; production runs behind TLS.
 	InsecureCookies bool
+	// Version is stamped into build_info metrics and logs. Empty means "dev".
+	Version string
+	// TrustedProxies names the peers whose X-Forwarded-For header is honored
+	// for audit attribution and login rate-limiting. Zero value trusts none.
+	TrustedProxies TrustedProxies
+	// MetricsToken authorizes GET /metrics independently of a user session.
+	// When empty, only an admin session can read metrics. When set, both the
+	// token and an admin session are accepted.
+	MetricsToken string
+	// LoginAttemptsPerMinute bounds login attempts from one client address.
+	// Zero uses the default (10).
+	LoginAttemptsPerMinute int
+	// DisablePersonalNamespace turns off the automatic read/write grant on
+	// /users/<username> that every non-admin otherwise receives.
+	DisablePersonalNamespace bool
 }
 
 // Server is the HTTP API.
 type Server struct {
-	cfg     Config
-	store   *store.Store
-	ring    *crypto.Ring
-	log     *slog.Logger
-	mux     *http.ServeMux
-	started time.Time
+	cfg            Config
+	store          *store.Store
+	ring           *crypto.Ring
+	log            *slog.Logger
+	mux            *http.ServeMux
+	started        time.Time
+	metrics        *metrics.Metrics
+	trustedProxies TrustedProxies
+	loginLimiter   *loginLimiter
 }
 
 // New assembles the router. It registers every route here rather than in
@@ -60,11 +82,27 @@ func New(cfg Config, st *store.Store, ring *crypto.Ring, log *slog.Logger) *Serv
 	if cfg.TokenTTL == 0 {
 		cfg.TokenTTL = 12 * time.Hour
 	}
-	s := &Server{cfg: cfg, store: st, ring: ring, log: log, mux: http.NewServeMux(), started: time.Now()}
+	s := &Server{
+		cfg:            cfg,
+		store:          st,
+		ring:           ring,
+		log:            log,
+		mux:            http.NewServeMux(),
+		started:        time.Now(),
+		metrics:        metrics.New(cfg.Version),
+		trustedProxies: cfg.TrustedProxies,
+		loginLimiter:   newLoginLimiter(cfg.LoginAttemptsPerMinute, time.Minute),
+	}
 
 	// Unauthenticated: health and login. Everything else goes through s.auth.
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
+	// Embedded API reference. Unauthenticated: it contains no secrets and is
+	// the documentation a new client needs before it can even log in.
+	s.mux.HandleFunc("GET /docs", s.handleDocs)
+	// Metrics are operational data, not secret material, but they still name
+	// routes and volumes. They are admin-only unless a scrape token is set.
+	s.mux.HandleFunc("GET /metrics", s.metricsGate(s.handleMetrics))
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
 
 	// Authenticated routes. `s.auth` wraps each so the identity is resolved
@@ -114,7 +152,7 @@ func New(cfg Config, st *store.Store, ring *crypto.Ring, log *slog.Logger) *Serv
 // encoded `%2F%2F` get the same 400 instead of one being redirected and the
 // other refused. Behavior no longer depends on how the slash was spelled.
 func (s *Server) Handler() http.Handler {
-	return s.recover(s.securityHeaders(s.requestLog(s.pathGuard(s.mux))))
+	return s.recover(s.securityHeaders(s.requestID(s.requestLog(s.pathGuard(s.mux)))))
 }
 
 // pathGuard rejects request paths that Go's router would otherwise repair.
@@ -183,13 +221,62 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Referrer-Policy", "no-referrer")
-		h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+		h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'")
 		// A secret API has no business being embedded or linked cross-origin.
 		// CORS is therefore not implemented at all rather than implemented
 		// permissively — see the note on handleOptions in the README.
 		h.Set("Cache-Control", "no-store")
+		// Browsers ignore HSTS on a plain-HTTP origin, so sending it costs
+		// nothing locally and closes the downgrade window as soon as TLS is
+		// terminated in front of the server (the normal deployment).
+		h.Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
+		h.Set("Permissions-Policy", "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()")
+		h.Set("Cross-Origin-Opener-Policy", "same-origin")
+		h.Set("Cross-Origin-Resource-Policy", "same-origin")
 		next.ServeHTTP(w, r)
 	})
+}
+
+// requestInfo is a per-request scratch pad shared between the logging
+// middleware and the auth middleware. The actor is not known until auth runs,
+// but the access log line is written by an outer handler, so a pointer in the
+// context is the one value both can see.
+type requestInfo struct {
+	Actor string
+}
+
+// requestID assigns a correlation id to every request.
+//
+// An inbound X-Request-ID is accepted only if it is short and uses a
+// log-safe alphabet; otherwise it is replaced. Echoing an arbitrary header
+// into the log would let a caller inject newlines or fabricate another
+// request's line.
+func (s *Server) requestID(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.Header.Get("X-Request-ID")
+		if !validRequestID(id) {
+			id = newID()
+		}
+		w.Header().Set("X-Request-ID", id)
+		ctx := context.WithValue(r.Context(), ctxRequestIDKey, id)
+		ctx = context.WithValue(ctx, ctxRequestInfoKey, &requestInfo{})
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func validRequestID(id string) bool {
+	if len(id) == 0 || len(id) > 64 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		b := id[i]
+		ok := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+			(b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // statusWriter records the status code for the access log.
@@ -209,8 +296,17 @@ func (w *statusWriter) WriteHeader(code int) {
 func (s *Server) requestLog(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
+		s.metrics.RequestStarted()
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(sw, r)
+		elapsed := time.Since(start)
+		s.metrics.RequestFinished()
+
+		route := r.Pattern
+		if route == "" {
+			route = "unmatched"
+		}
+		s.metrics.ObserveRequest(r.Method, route, sw.status, elapsed)
 
 		level := slog.LevelInfo
 		if sw.status >= 500 {
@@ -218,13 +314,19 @@ func (s *Server) requestLog(next http.Handler) http.Handler {
 		} else if sw.status >= 400 {
 			level = slog.LevelWarn
 		}
-		s.log.Log(r.Context(), level, "request",
+		attr := []any{
+			"request_id", requestIDFrom(r.Context()),
 			"method", r.Method,
 			"path", r.URL.Path,
+			"route", route,
 			"status", sw.status,
-			"dur_ms", time.Since(start).Milliseconds(),
-			"remote", clientIP(r),
-		)
+			"dur_ms", elapsed.Milliseconds(),
+			"remote", s.clientIP(r),
+		}
+		if info, _ := r.Context().Value(ctxRequestInfoKey).(*requestInfo); info != nil && info.Actor != "" {
+			attr = append(attr, "user", info.Actor)
+		}
+		s.log.Log(r.Context(), level, "request", attr...)
 	})
 }
 
@@ -281,11 +383,16 @@ func (s *Server) auth(next http.HandlerFunc) http.Handler {
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
+		grants = s.effectiveGrants(user, grants)
 
 		// Last use is recorded for `keyring whoami` and for spotting a token
 		// still live somewhere it should not be. Best-effort: a failure here
 		// must not fail the request that triggered it.
 		s.store.TouchToken(ctx, tok.ID)
+
+		if info, _ := ctx.Value(ctxRequestInfoKey).(*requestInfo); info != nil {
+			info.Actor = user.Username
+		}
 
 		ctx = context.WithValue(ctx, ctxUserKey, user)
 		ctx = context.WithValue(ctx, ctxGrantsKey, grants)
@@ -316,14 +423,70 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	if err := s.store.Ping(ctx); err != nil {
-		writeError(w, http.StatusServiceUnavailable, "database unreachable: "+err.Error())
+		// The driver error can contain a host, a username or a DSN fragment.
+		// It belongs in the operator's log, not in an unauthenticated body.
+		s.log.Error("readiness probe failed", "err", err)
+		s.metrics.SetDatabaseReady(false)
+		writeError(w, http.StatusServiceUnavailable, "database unreachable")
 		return
 	}
+	s.metrics.SetDatabaseReady(true)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
 		"driver": s.store.Driver(),
 		"time":   time.Now().UTC().Format(time.RFC3339),
 	})
+}
+
+// handleDocs serves the embedded HTTP API reference.
+func (s *Server) handleDocs(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(docs.API))
+}
+
+// metricsGate authorizes /metrics.
+//
+// A scrape token is accepted when configured, so Prometheus does not need a
+// user account. An admin session is accepted too, which is what `keyring
+// metrics` uses. Anyone else is refused: metrics name routes and volumes and
+// are not public for the same reason the audit log is not.
+func (s *Server) metricsGate(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.cfg.MetricsToken != "" && tokenMatches(bearerToken(r), s.cfg.MetricsToken) {
+			next(w, r)
+			return
+		}
+		s.auth(func(w http.ResponseWriter, r *http.Request) {
+			u := userFrom(r.Context())
+			if u == nil || u.Role != store.RoleAdmin {
+				writeError(w, http.StatusForbidden, "admin role required")
+				return
+			}
+			next(w, r)
+		}).ServeHTTP(w, r)
+	}
+}
+
+// tokenMatches compares two secrets without an early-exit timing signal. The
+// values are hashed first so a length difference is not observable either.
+func tokenMatches(provided, want string) bool {
+	if provided == "" || want == "" {
+		return false
+	}
+	a := sha256.Sum256([]byte(provided))
+	b := sha256.Sum256([]byte(want))
+	return subtle.ConstantTimeCompare(a[:], b[:]) == 1
+}
+
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	if err := s.metrics.WritePrometheus(w); err != nil {
+		// The response is already underway; log rather than try to replace it.
+		s.log.Debug("metrics write failed", "err", err)
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -342,34 +505,23 @@ func bearerToken(r *http.Request) string {
 	return strings.TrimSpace(h[len(prefix):])
 }
 
-// clientIP returns the peer address, honoring X-Forwarded-For only when it
-// is present. It is used for logging and rate-limiting, never for
-// authorization — spoofable headers must not decide who you are.
-func clientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if i := strings.IndexByte(xff, ','); i >= 0 {
-			return strings.TrimSpace(xff[:i])
-		}
-		return strings.TrimSpace(xff)
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
-}
-
 // writeJSON writes a response body.
+//
+// The body is encoded into a buffer before the status line is written, so a
+// marshal failure can still become a 500. Writing the header first (as an
+// obvious implementation does) turns that failure into an empty 200, which
+// tells the client a request succeeded when it produced nothing.
 func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	// Encoding to a buffer first means a marshal error cannot produce a
-	// truncated 200 — the client gets an error, not half a document.
-	var buf strings.Builder
+	var buf bytes.Buffer
 	if err := json.NewEncoder(&buf).Encode(v); err != nil {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":{"code":"Internal Server Error","message":"internal error"}}` + "\n"))
 		return
 	}
-	_, _ = w.Write([]byte(buf.String()))
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(buf.Bytes())
 }
 
 // writeError writes the uniform error envelope.

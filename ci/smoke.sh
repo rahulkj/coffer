@@ -97,6 +97,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# The export-without-force assertions below are only a refusal when there is no
+# terminal to ask: with a TTY on stdin, `keyring export` prompts and blocks, and
+# the smoke test hangs waiting for an answer nobody is going to type. The rest of
+# the script is already written for a non-interactive run (every overwrite uses
+# --force), so force stdin to /dev/null for the whole process. Piped commands
+# such as `printf ... | keyring set` keep their own stdin and are unaffected.
+exec 0</dev/null
+
 # ---------------------------------------------------------------------------
 # Build
 # ---------------------------------------------------------------------------
@@ -212,6 +220,17 @@ LOGIN_OUT="$(COFFER_USERNAME=admin COFFER_PASSWORD="$COFFER_ADMIN_PASSWORD" "$K"
   || bad "login failed: $LOGIN_OUT"
 assert_contains "login reports the identity" "$LOGIN_OUT" "admin"
 
+# Metrics are part of the server contract, not an afterthought: if the
+# endpoint stops answering, the scrape silently goes stale.
+METRICS="$("$K" metrics 2>/dev/null || true)"
+assert_contains "metrics exposes request totals" "$METRICS" "coffer_http_requests_total"
+assert_contains "metrics exposes build info"     "$METRICS" "coffer_build_info"
+
+# Seed the admin's private home while the admin session is active; alice will
+# try (and fail) to read it after her own login below.
+printf '%s\n' 'admin-only' | "$K" set users/admin/smoke >/dev/null 2>&1 \
+  || bad "admin could not write its own home"
+
 # The config holds a live bearer token. Under a permissive umask, a file
 # created 0600 would still be world-readable if the code never re-chmodded
 # it — and this is the check that says which.
@@ -312,6 +331,22 @@ ok "created alice with a read-only grant on /services"
 COFFER_USERNAME=alice COFFER_PASSWORD='alice-smoke-passphrase' "$K" login >/dev/null 2>&1 \
   || bad "alice login failed"
 ok "alice logged in"
+
+ALICE_WHOAMI="$("$K" whoami 2>/dev/null || true)"
+assert_contains "whoami shows alice's private home" "$ALICE_WHOAMI" "/users/alice"
+
+# The home is implicit: alice was created with only /services:read, yet she
+# can write and read her own namespace.
+printf '%s\n' 'alice-only' | "$K" set users/alice/smoke >/dev/null 2>&1 \
+  || bad "alice could not write her private home"
+assert_eq "alice reads her private home" \
+  "$("$K" get users/alice/smoke 2>/dev/null)" "alice-only"
+
+# ...and only her own. A guessed path into another account's home is denied.
+assert_exit "alice cannot read another user's home" 1 "$K" get users/admin/smoke
+ALICE_LIST="$("$K" ls /users/admin --json 2>/dev/null || true)"
+assert_not_contains "alice's listing of admin's home is empty" "$ALICE_LIST" "/users/admin/smoke"
+assert_exit "non-admin metrics are refused" 1 "$K" metrics
 
 # Read must succeed with the read-only grant — proving the grant was
 # applied at all, so that the denial below cannot be explained by alice

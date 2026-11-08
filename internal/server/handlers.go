@@ -34,6 +34,9 @@ type sessionUser struct {
 	Username string        `json:"username"`
 	Role     store.Role    `json:"role"`
 	Grants   []store.Grant `json:"grants"`
+	// Home is the caller's private namespace. It is derived, not stored, and
+	// is empty when the personal namespace is disabled.
+	Home string `json:"home,omitempty"`
 }
 
 // handleLogin exchanges a username and password for a bearer token.
@@ -45,17 +48,35 @@ type sessionUser struct {
 // network noise: the Argon2 cost is the same whether or not the user exists,
 // because a non-existent user is still hashed against a dummy value.
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	remote := s.clientIP(r)
+
+	// Reject before decoding or hashing: a password spray should not be able
+	// to make the server spend 64 MiB and three Argon2 passes per attempt.
+	if s.loginLimiter != nil {
+		if ok, retry := s.loginLimiter.allow(remote); !ok {
+			seconds := int(retry/time.Second) + 1
+			s.metrics.Login("throttled")
+			s.audit(ctx, "auth.login", "", remote, "throttle")
+			s.log.Warn("login rate limited", "remote", remote, "retry_after_s", seconds)
+			w.Header().Set("Retry-After", strconv.Itoa(seconds))
+			writeError(w, http.StatusTooManyRequests,
+				"too many login attempts from this address — try again later")
+			return
+		}
+	}
+
 	var req loginRequest
 	if err := decodeBody(r, &req, 4<<10); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if req.Username == "" || req.Password == "" {
+		s.metrics.Login("deny")
 		writeError(w, http.StatusUnauthorized, "invalid username or password")
 		return
 	}
 
-	ctx := r.Context()
 	user, err := s.store.GetUserByUsername(ctx, req.Username)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -63,7 +84,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			// distinguishable from a wrong password by timing. The stored
 			// parameters are the ones the real hash would have used.
 			auth.VerifyPassword(dummyHash, req.Password)
-			s.audit(ctx, "auth.login", "", clientIP(r), "deny")
+			s.metrics.Login("deny")
+			s.log.Warn("login failed", "user", req.Username, "remote", remote, "reason", "unknown user")
+			s.audit(ctx, "auth.login", "", remote, "deny")
 			writeError(w, http.StatusUnauthorized, "invalid username or password")
 			return
 		}
@@ -73,12 +96,16 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !auth.VerifyPassword(user.PasswordHash, req.Password) {
-		s.audit(ctx, "auth.login", "", clientIP(r), "deny")
+		s.metrics.Login("deny")
+		s.log.Warn("login failed", "user", req.Username, "remote", remote, "reason", "bad password")
+		s.audit(ctx, "auth.login", "", remote, "deny")
 		writeError(w, http.StatusUnauthorized, "invalid username or password")
 		return
 	}
 	if user.Disabled {
-		s.audit(ctx, "auth.login", "", clientIP(r), "deny")
+		s.metrics.Login("deny")
+		s.log.Warn("login refused", "user", req.Username, "remote", remote, "reason", "disabled")
+		s.audit(ctx, "auth.login", "", remote, "deny")
 		// Disabled is a distinct message: it is not a secret that the
 		// account exists (the user just proved they know the password) and
 		// without it the person would keep retrying a correct password.
@@ -112,12 +139,18 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	grants = s.effectiveGrants(user, grants)
 
-	s.audit(ctx, "auth.login", user.Username, clientIP(r), "allow")
+	s.metrics.Login("allow")
+	s.log.Info("login succeeded", "user", user.Username, "remote", remote)
+	s.audit(ctx, "auth.login", user.Username, remote, "allow")
 	writeJSON(w, http.StatusOK, loginResponse{
 		Token:     token,
 		ExpiresAt: tok.ExpiresAt,
-		User:      sessionUser{ID: user.ID, Username: user.Username, Role: user.Role, Grants: grants},
+		User: sessionUser{
+			ID: user.ID, Username: user.Username, Role: user.Role,
+			Grants: grants, Home: s.homeFor(user),
+		},
 	})
 }
 
@@ -159,7 +192,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if u != nil {
 		name = u.Username
 	}
-	s.audit(r.Context(), "auth.logout", name, clientIP(r), "allow")
+	s.audit(r.Context(), "auth.logout", name, s.clientIP(r), "allow")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -174,6 +207,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		Username: u.Username,
 		Role:     u.Role,
 		Grants:   grantsFrom(r.Context()),
+		Home:     s.homeFor(u),
 	})
 }
 
@@ -228,7 +262,7 @@ func (s *Server) handleGetSecret(w http.ResponseWriter, r *http.Request) {
 	}
 	u, acc := s.check(r.Context(), ActionRead, path)
 	if !acc.Allowed {
-		s.auditRead(r.Context(), u, path, clientIP(r), "deny")
+		s.auditRead(r.Context(), u, path, s.clientIP(r), "deny")
 		writeError(w, http.StatusForbidden, acc.Reason)
 		return
 	}
@@ -264,7 +298,7 @@ func (s *Server) handleGetSecret(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.auditRead(r.Context(), u, path, clientIP(r), "allow")
+	s.auditRead(r.Context(), u, path, s.clientIP(r), "allow")
 	writeJSON(w, http.StatusOK, secretResponse{
 		Path:      sec.Path,
 		Type:      sec.Type,
@@ -356,7 +390,7 @@ func (s *Server) handleGetSecretVersions(w http.ResponseWriter, r *http.Request,
 		})
 	}
 
-	s.auditRead(r.Context(), u, path, clientIP(r), "allow")
+	s.auditRead(r.Context(), u, path, s.clientIP(r), "allow")
 	writeJSON(w, http.StatusOK, versionsResponse{Path: path, Versions: out})
 }
 
@@ -376,7 +410,7 @@ func (s *Server) handlePutSecret(w http.ResponseWriter, r *http.Request) {
 
 	u, acc := s.check(r.Context(), ActionWrite, path)
 	if !acc.Allowed {
-		s.auditWrite(r.Context(), u, path, clientIP(r), "deny")
+		s.auditWrite(r.Context(), u, path, s.clientIP(r), "deny")
 		writeError(w, http.StatusForbidden, acc.Reason)
 		return
 	}
@@ -435,7 +469,7 @@ func (s *Server) handlePutSecret(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.auditWrite(r.Context(), u, path, clientIP(r), "allow")
+	s.auditWrite(r.Context(), u, path, s.clientIP(r), "allow")
 	writeJSON(w, http.StatusOK, metaResponse{
 		Path:      sec.Path,
 		Type:      sec.Type,
@@ -455,7 +489,7 @@ func (s *Server) handleDeleteSecret(w http.ResponseWriter, r *http.Request) {
 	}
 	u, acc := s.check(r.Context(), ActionDelete, path)
 	if !acc.Allowed {
-		s.auditWrite(r.Context(), u, path, clientIP(r), "deny")
+		s.auditWrite(r.Context(), u, path, s.clientIP(r), "deny")
 		writeError(w, http.StatusForbidden, acc.Reason)
 		return
 	}
@@ -473,7 +507,7 @@ func (s *Server) handleDeleteSecret(w http.ResponseWriter, r *http.Request) {
 	// A distinct action from write: "rotated a value" and "removed it" are
 	// different incidents, and collapsing them into one verb makes the log
 	// useless for answering "when did this disappear".
-	s.auditSecret(r.Context(), "secret.delete", u, path, clientIP(r), "allow")
+	s.auditSecret(r.Context(), "secret.delete", u, path, s.clientIP(r), "allow")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": path, "deleted": true})
 }
 
@@ -624,6 +658,7 @@ func (s *Server) audit(ctx context.Context, action, actor, remote, outcome strin
 	}); err != nil {
 		// An audit write failing must not fail the request it describes —
 		// but it is logged loudly, because a gap in the log is a real loss.
+		s.metrics.AuditAppendFailed()
 		s.log.Error("audit append failed", "err", err, "action", action)
 	}
 }
@@ -639,10 +674,12 @@ func (s *Server) auditSecret(ctx context.Context, action string, u store.User, p
 	if u.ID != "" {
 		name = u.Username
 	}
+	s.metrics.SecretOperation(strings.TrimPrefix(action, "secret."), outcome)
 	if err := s.store.AppendAudit(ctx, store.AuditEntry{
 		At: time.Now(), Actor: name, Action: action, Path: path,
 		RemoteAddr: remote, Outcome: outcome,
 	}); err != nil {
+		s.metrics.AuditAppendFailed()
 		s.log.Error("audit append failed", "err", err, "action", action, "path", path)
 	}
 }

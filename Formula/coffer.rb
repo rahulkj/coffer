@@ -62,26 +62,26 @@
 class Coffer < Formula
   desc "Encrypted secrets store: cofferd server, keyring CLI"
   homepage "https://github.com/rahulkj/coffer"
-  version "1.1.0"
+  version "1.2.0"
   license "LicenseRef-License"
 
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/rahulkj/coffer/releases/download/v#{version}/coffer_#{version}_darwin_arm64.tar.gz"
-      sha256 "4cf3d649e72c25c9eb80607b72fba5ccfb1d94dc6f6d96774227097015ad928c"
+      sha256 "bf5866af9a552e77c9ea1d31d6720882bfdf22cb83f91af007dd3d20d89ce4d1"
     else
       url "https://github.com/rahulkj/coffer/releases/download/v#{version}/coffer_#{version}_darwin_amd64.tar.gz"
-      sha256 "9f6bab13f059a921414ca71ce473556bcc73d857fe589fe543e2e4765c1fb0ea"
+      sha256 "e2371ba9438a2b561f8a5c1e115cbf8348dac8171311c113ea9b72f25f1c0180"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
       url "https://github.com/rahulkj/coffer/releases/download/v#{version}/coffer_#{version}_linux_arm64.tar.gz"
-      sha256 "1c71f61c8365852d32c8d99f0dbc68f027dc3d0aeb424440ec6374a40a6d8523"
+      sha256 "97ea31820941eba23a72d1b91e3ddb5a19ece0f55c7ad9bfa455e32de0f28135"
     else
       url "https://github.com/rahulkj/coffer/releases/download/v#{version}/coffer_#{version}_linux_amd64.tar.gz"
-      sha256 "207ee80d7951e1a9aeac164527ca1a564f87b252b6d79a7d4a69efbe58b1af0c"
+      sha256 "d62295c6c5d320cdb08cdaa9d3d937fc95110619c9b3596c8dc11edf0e26ca2c"
     end
   end
 

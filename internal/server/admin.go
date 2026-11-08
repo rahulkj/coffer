@@ -168,7 +168,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.audit(r.Context(), "user.create", admin.Username, clientIP(r), "allow")
+	s.audit(r.Context(), "user.create", admin.Username, s.clientIP(r), "allow")
 	writeJSON(w, http.StatusCreated, userResponse{
 		ID: u.ID, Username: u.Username, Role: u.Role, Grants: grants,
 		CreatedAt: u.CreatedAt, UpdatedAt: u.UpdatedAt,
@@ -324,7 +324,7 @@ func (s *Server) handlePatchUser(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	s.audit(r.Context(), "user.update", admin.Username, clientIP(r), "allow")
+	s.audit(r.Context(), "user.update", admin.Username, s.clientIP(r), "allow")
 
 	// Re-read so the response reflects what was actually stored.
 	refreshed, err := s.store.GetUserByUsername(r.Context(), name)
@@ -385,7 +385,7 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	s.audit(r.Context(), "user.delete", admin.Username, clientIP(r), "allow")
+	s.audit(r.Context(), "user.delete", admin.Username, s.clientIP(r), "allow")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": name})
 }
 

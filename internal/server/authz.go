@@ -15,6 +15,7 @@ package server
 
 import (
 	"context"
+	"sort"
 	"strings"
 
 	"github.com/rahulkj/coffer/internal/paths"
@@ -174,6 +175,71 @@ func grantReason(action Action, g store.Grant) string {
 	return "write grant on " + g.Prefix
 }
 
+// personalHome is the path a user owns without an explicit grant.
+//
+// It is additive to the grant model, not a replacement: an admin still grants
+// shared prefixes, but every non-admin also gets read/write on their own
+// namespace. A username is used verbatim when it is already a valid path
+// segment; otherwise (usernames may contain -, @, + or :) the stable user id
+// is used so every account still has a private home. The path is returned to
+// the client in /auth/me and shown by `keyring whoami`.
+func personalHome(u *store.User) string {
+	if u == nil {
+		return ""
+	}
+	if p, err := paths.Validate("/users/" + u.Username); err == nil {
+		return p
+	}
+	if u.ID != "" {
+		return "/users/" + u.ID
+	}
+	return ""
+}
+
+// homeFor is personalHome honoring the server's opt-out. It is what the
+// session endpoints report; effectiveGrants uses the same switch.
+func (s *Server) homeFor(u *store.User) string {
+	if s.cfg.DisablePersonalNamespace {
+		return ""
+	}
+	return personalHome(u)
+}
+
+// effectiveGrants merges the stored grants with the implicit personal-home
+// grant. Explicit grants stay first on an equal-length tie, so an admin who
+// deliberately configured /users/<name> still decides what it means.
+//
+// The result is sorted longest-first, which is the invariant authorize
+// depends on.
+func (s *Server) effectiveGrants(u *store.User, explicit []store.Grant) []store.Grant {
+	if u == nil || u.Role == store.RoleAdmin || s.cfg.DisablePersonalNamespace {
+		return explicit
+	}
+	home := personalHome(u)
+	if home == "" {
+		return explicit
+	}
+	for _, g := range explicit {
+		if g.Prefix == home {
+			// Already configured explicitly; do not add a second, equal
+			// grant that could shadow the admin's read/write choice.
+			return explicit
+		}
+	}
+	out := make([]store.Grant, 0, len(explicit)+1)
+	out = append(out, explicit...)
+	out = append(out, store.Grant{
+		UserID:   u.ID,
+		Prefix:   home,
+		CanRead:  true,
+		CanWrite: true,
+	})
+	sort.SliceStable(out, func(i, j int) bool {
+		return len(out[i].Prefix) > len(out[j].Prefix)
+	})
+	return out
+}
+
 // listFilter returns the prefixes a user may list under, so a listing is
 // never "everything, then filter in the handler".
 //
@@ -204,6 +270,8 @@ const (
 	ctxUserKey contextKey = iota
 	ctxGrantsKey
 	ctxTokenIDKey
+	ctxRequestIDKey
+	ctxRequestInfoKey
 )
 
 // userFrom extracts the authenticated user, or nil.
@@ -222,5 +290,11 @@ func grantsFrom(ctx context.Context) []store.Grant {
 // exact credential in use.
 func tokenIDFrom(ctx context.Context) string {
 	id, _ := ctx.Value(ctxTokenIDKey).(string)
+	return id
+}
+
+// requestIDFrom returns the correlation id assigned by requestID.
+func requestIDFrom(ctx context.Context) string {
+	id, _ := ctx.Value(ctxRequestIDKey).(string)
 	return id
 }

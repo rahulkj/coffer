@@ -21,6 +21,7 @@ type sessionUser struct {
 	Role     string  `json:"role"`
 	Disabled bool    `json:"disabled"`
 	Grants   []grant `json:"grants"`
+	Home     string  `json:"home,omitempty"`
 }
 
 type grant struct {
@@ -338,13 +339,16 @@ func emitSession(me sessionUser, cfg Config) error {
 
 	// Every line pads to the widest label in the block, so the values form
 	// one column and the block reads as a report rather than a list.
-	w := labelWidth("user", "role", "server", "session expires", "state")
+	w := labelWidth("user", "role", "home", "server", "session expires", "state")
 	labeled(w, "user", bold(me.Username))
 	role := me.Role
 	if role == "admin" {
 		role = green(role)
 	}
 	labeled(w, "role", role)
+	if me.Home != "" {
+		labeled(w, "home", me.Home)
+	}
 	labeled(w, "server", cfg.Server)
 	if cfg.ExpiresAt != "" {
 		labeled(w, "session expires", utcStamp(cfg.ExpiresAt))
@@ -504,6 +508,44 @@ func cmdStatus(fs *flag.FlagSet, args []string) error {
 		fmt.Println(yellow("COFFER_INSECURE is set — TLS certificates are NOT being verified"))
 	}
 	return nil
+}
+
+// cmdMetrics prints the server's Prometheus exposition text.
+//
+// The server authorizes this exactly like /docs is not: metrics name routes
+// and volumes, so the endpoint accepts an admin session or a dedicated scrape
+// token (COFFER_METRICS_TOKEN on the server). A non-admin session gets the
+// server's normal 403, which the client renders like any other refusal.
+func cmdMetrics(fs *flag.FlagSet, args []string) error {
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return usagef("usage: keyring metrics")
+	}
+
+	cfg := loadConfig()
+	if cfg.Server == "" {
+		return usagef("no server configured — run `keyring login --server <url>` first")
+	}
+	client := NewClient(cfg.Server)
+	if token := strings.TrimSpace(os.Getenv("COFFER_METRICS_TOKEN")); token != "" {
+		// A scrape token works without a human session, which is what makes
+		// this usable from the same automation that scrapes the endpoint.
+		client.Token = token
+	} else {
+		if err := requireAuth(cfg); err != nil {
+			return err
+		}
+		client.Token = cfg.Token
+	}
+
+	raw, err := client.GetText("/metrics")
+	if err != nil {
+		return err
+	}
+	_, err = os.Stdout.Write(raw)
+	return err
 }
 
 // ---------------------------------------------------------------------------

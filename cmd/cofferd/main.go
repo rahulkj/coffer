@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -43,6 +44,10 @@ Environment:
   COFFER_ADMIN_USERNAME   bootstrap admin username         (default admin)
   COFFER_ADMIN_PASSWORD   bootstrap admin password; generated if unset
   COFFER_LOG_LEVEL        debug, info, warn, error         (default info)
+  COFFER_TRUSTED_PROXIES  CIDRs whose X-Forwarded-For is trusted (default: none)
+  COFFER_METRICS_TOKEN    bearer token for GET /metrics; unset = admin session only
+  COFFER_LOGIN_RATE       login attempts per minute per address (default 10)
+  COFFER_PERSONAL_NAMESPACE  "false" disables the implicit /users/<name> grant (default true)
   COFFER_HEALTH_URL       target for "cofferd healthcheck" (default http://127.0.0.1:8080/healthz)
 
 Exit codes:
@@ -120,6 +125,20 @@ func run() error {
 		return fmt.Errorf("COFFER_TOKEN_TTL must be a positive duration, got %q", os.Getenv("COFFER_TOKEN_TTL"))
 	}
 
+	trusted, err := server.ParseTrustedProxies(os.Getenv("COFFER_TRUSTED_PROXIES"))
+	if err != nil {
+		return err
+	}
+
+	loginRate := 10
+	if raw := strings.TrimSpace(os.Getenv("COFFER_LOGIN_RATE")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 {
+			return fmt.Errorf("COFFER_LOGIN_RATE must be a positive integer, got %q", raw)
+		}
+		loginRate = n
+	}
+
 	cfg := server.Config{
 		Addr:              env("COFFER_LISTEN", ":8080"),
 		TokenTTL:          ttl,
@@ -128,7 +147,12 @@ func run() error {
 		// Cookies are only set by nothing in this API — tokens travel in
 		// the Authorization header. The flag exists for future browser use
 		// and defaults to the secure choice.
-		InsecureCookies: strings.EqualFold(os.Getenv("COFFER_INSECURE_COOKIES"), "true"),
+		InsecureCookies:          strings.EqualFold(os.Getenv("COFFER_INSECURE_COOKIES"), "true"),
+		Version:                  version,
+		TrustedProxies:           trusted,
+		MetricsToken:             strings.TrimSpace(os.Getenv("COFFER_METRICS_TOKEN")),
+		LoginAttemptsPerMinute:   loginRate,
+		DisablePersonalNamespace: strings.EqualFold(env("COFFER_PERSONAL_NAMESPACE", "true"), "false"),
 	}
 
 	if created, err := server.Bootstrap(ctx, st, cfg, log); err != nil {
@@ -149,8 +173,14 @@ func run() error {
 		ReadTimeout:  30 * time.Second,
 		WriteTimeout: 30 * time.Second,
 		IdleTimeout:  120 * time.Second,
-		// No MaxHeaderBytes override: Go's 1 MiB default is already bounded,
-		// and lowering it risks breaking a proxy that adds headers.
+		// A bearer token and a handful of proxy headers fit easily in 64 KiB.
+		// Bounding the header below Go's 1 MiB default removes memory a
+		// hostile client would otherwise be allowed to spend per connection.
+		MaxHeaderBytes: 64 << 10,
+		// Route net/http's own errors (malformed requests, TLS handshake
+		// failures) through the structured logger instead of the default
+		// stderr sink, so the process emits one log format.
+		ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelWarn),
 	}
 
 	errCh := make(chan error, 1)
@@ -303,8 +333,10 @@ func openStore(ctx context.Context) (*store.Store, error) {
 		dsn = path
 		// modernc.org/sqlite's DSN accepts pragmas as query parameters. WAL
 		// and a busy timeout are what keep concurrent reads from failing
-		// with SQLITE_BUSY while a write is in flight.
-		dsn += "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
+		// with SQLITE_BUSY while a write is in flight. secure_delete zeroes
+		// freed pages; the payload is encrypted anyway, but defence in depth
+		// costs one pragma.
+		dsn += "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=secure_delete(1)"
 		if err := ensureDir(path); err != nil {
 			return nil, err
 		}
@@ -322,6 +354,13 @@ func openStore(ctx context.Context) (*store.Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
+	// The directory is created 0700 above, but the file itself is created by
+	// the driver under the process umask. Tighten it (and WAL/SHM siblings)
+	// explicitly so a permissive umask cannot leave the encrypted database
+	// readable by another local account.
+	if driver == store.DriverSQLite {
+		hardenSQLiteFiles(env("COFFER_SQLITE_PATH", "./coffer.db"))
+	}
 	return st, nil
 }
 
@@ -337,10 +376,24 @@ func ensureDir(path string) error {
 		return nil // relative filename in the working directory
 	}
 	dir := path[:i]
-	if err := os.MkdirAll(dir, 0o750); err != nil {
+	// 0700, not 0750: the database is a bearer of ciphertext and the audit
+	// log, and there is no reason for a group to read either.
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create database directory %s: %w", dir, err)
 	}
 	return nil
+}
+
+// hardenSQLiteFiles best-effort chmods the database and its WAL sidecars.
+// Failure is not fatal on platforms where chmod semantics differ, so the
+// error is deliberately ignored after the attempt.
+func hardenSQLiteFiles(path string) {
+	if path == "" || path == ":memory:" || strings.HasPrefix(path, "file::memory:") {
+		return
+	}
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		_ = os.Chmod(path+suffix, 0o600)
+	}
 }
 
 // env reads a variable with a default, trimming whitespace so a value

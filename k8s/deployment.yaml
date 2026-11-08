@@ -89,6 +89,24 @@ data:
   # and is a ConfigMap edit plus a rollout away.
   COFFER_LOG_LEVEL: "info"
 
+  # The Service is ClusterIP and the ingress is the intended route. The
+  # ingress appends the real client address to X-Forwarded-For, so the
+  # rightmost hop is that address; "*" trusts the immediate (ingress) peer
+  # and ignores any client-supplied prefix. Without this, every audit entry
+  # and every login rate-limit bucket would be keyed by the ingress pod's
+  # address instead of the caller's. If pods are allowed to reach the
+  # Service directly, replace "*" with the ingress controller's pod CIDR.
+  COFFER_TRUSTED_PROXIES: "*"
+
+  # Login attempts per minute per client address. Raise only with a matching
+  # CPU/memory bump: each attempt still costs a 64 MiB Argon2 hash when it
+  # reaches the password check.
+  COFFER_LOGIN_RATE: "10"
+
+  # Uncomment to let Prometheus scrape /metrics without an admin session.
+  # Keep the value in the Secret instead if it is a real credential.
+  # COFFER_METRICS_TOKEN: ""
+
   # An identifier, not key material — safe in a ConfigMap, and it has to be
   # here rather than in the Secret because the key RING spans both: the
   # active key's id sits beside its bytes in COFFER_OLD_KEYS, and a rotation
