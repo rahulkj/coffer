@@ -1,35 +1,29 @@
-name: Build & Deploy
+name: Pipeline
 
 on:
   push:
     branches: ["*"]
-    # A `v*` tag is a release. Without the tags filter a push of a tag
-    # matches nothing at all — `branches` and `tags` are alternatives here,
-    # not a union — so tagging a version would build nothing and publish
-    # nothing, which looks exactly like a broken release pipeline.
+    # A `v*` tag is a release: one pipeline runs the checks and, when the ref
+    # is a tag, publishes the release packages.
     tags: ["v*"]
   workflow_dispatch:
 
-# Two rapid pushes would race to push the manifests repo (second push fails on
-# a non-fast-forward). Serialize per branch instead.
+# One pipeline per ref at a time. The deploy step pushes the manifests repo,
+# so two runs on the same ref must not race.
 concurrency:
-  group: deploy-${{ github.ref }}
+  group: pipeline-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-
-  # ---------------------------------------------------------------------
-  # build — everything that can be checked without a registry or a cluster.
-  # ---------------------------------------------------------------------
-  build:
+  pipeline:
     runs-on: ubuntu-latest
-    # Generous for a Go build, and present to stop something hanging forever
-    # rather than to predict how long it takes.
-    #
-    # This is a JOB key, not a workflow key. Written at the top level the YAML
-    # still parses and every local check passes, while GitHub rejects the whole
-    # run with zero jobs and an unrerunnable failure.
-    timeout-minutes: 20
+    timeout-minutes: 90
+
+    permissions:
+      # Needed only when a tag publishes a GitHub release. Other steps do not
+      # use this token.
+      contents: write
+      actions: write
 
     env:
       HARBOR_REGISTRY_URL: ${{ vars.HARBOR_REGISTRY_URL }}
@@ -37,111 +31,53 @@ jobs:
       IMAGE_NAME: ${{ vars.IMAGE_NAME }}
 
     steps:
-    - uses: actions/checkout@v7
-
-    # go-version-file reads `go 1.27` from go.mod rather than a hard-coded
-    # string in two places. A runner image that ships an older toolchain
-    # would otherwise fail on `gopls`-era syntax with a message about the
-    # runner rather than about the version.
-    - name: Setup Go
-      uses: actions/setup-go@v5
-      with:
-        go-version-file: go.mod
-        # The module cache is keyed on go.sum, so a dependency change
-        # invalidates it and a source-only change does not.
-        cache: true
-
-    # The gate on formatting, before anything else runs. `gofmt -l` lists the
-    # files that WOULD change and exits 0 either way, so this has to compare
-    # against empty — a bare `gofmt -l .` step reports the diff and passes,
-    # which is how a repository drifts into three styles.
-    - name: Check formatting
-      run: |
-        set -euo pipefail
-        unformatted="$(gofmt -l .)"
-        if [ -n "$unformatted" ]; then
-          echo "::error::these Go files are not gofmt-clean: $unformatted"
-          gofmt -d $unformatted
-          exit 1
-        fi
-        echo "✓ gofmt clean"
-
-    - name: Vet
-      run: go vet ./...
-
-    # Built before tested, deliberately: a package that does not compile
-    # produces a test failure that names the compile error in a context
-    # nobody reads as a compile error. Building both commands here also
-    # catches a `cmd/` package that was only ever built on a developer's
-    # machine — an x/term import missing from go.sum, for instance, which
-    # a package test would never touch.
-    - name: Build both binaries
-      run: |
-        set -euo pipefail
-        mkdir -p bin
-        CGO_ENABLED=0 go build -trimpath -o bin/cofferd ./cmd/cofferd
-        CGO_ENABLED=0 go build -trimpath -o bin/keyring ./cmd/keyring
-        ./bin/cofferd -version
-        ./bin/keyring --version
-
-    - name: Test
-      run: go test ./...
-
-    # The three shell scripts under ci/ are the deployment path: they build
-    # the image, render the manifest, and bootstrap the repository's
-    # secrets. A bug in one of them is a bug in a step that runs when
-    # something is already being changed, so it is checked here rather than
-    # at the moment it matters. shellcheck ships on the runner image.
-    - name: Lint shell scripts
-      run: shellcheck ci/*.sh
-
-    # The race detector is not redundant with the step above. The server
-    # handles concurrent requests against a shared store and a shared key
-    # ring, and a data race there is a correctness bug that only ever
-    # appears under load — the default run does not detect it, and it is
-    # the class of bug that is cheapest to find here and hardest to find
-    # in a production audit log.
-    #
-    # Skipped on the race-prone paths only if it ever proves too slow; for
-    # now it is seconds and stays.
-    - name: Test under the race detector
-      run: go test -race ./...
-
-    # The end-to-end check: boot the real server on a scratch database and
-    # drive the built CLI through the whole lifecycle. It runs in `build`
-    # rather than in the image job because a failure here is a code
-    # failure, and a code failure should be visible in the same job that
-    # ran the tests.
-    - name: Smoke test
-      run: ./ci/smoke.sh
-
-  # ---------------------------------------------------------------------
-  # image — build and push, split from `build` because it is legitimately
-  # slow (two architectures) and from `deploy` because a slow build must
-  # not eat the manifest job's budget. `concurrency` above serializes
-  # pushes, so an unbounded job is a queue nothing drains.
-  # ---------------------------------------------------------------------
-  image:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    needs: build
-
-    env:
-      HARBOR_REGISTRY_URL: ${{ vars.HARBOR_REGISTRY_URL }}
-      HARBOR_PROJECT: ${{ vars.HARBOR_PROJECT }}
-      IMAGE_NAME: ${{ vars.IMAGE_NAME }}
-
-    steps:
-      # The image job needs the source. Missing, the failure is immediate
-      # and literal — "open Dockerfile: no such file" — which at least is
-      # not a subtle one.
       - uses: actions/checkout@v7
 
-      # Skip `docker login` — its daemon preflight ping to /v2/ gets a 403
-      # from Harbor/Cloudflare before credentials are even used (podman's
-      # challenge-based login succeeds against the same secrets). BuildKit's
-      # push does the normal challenge/token flow, so a hand-built auth
-      # config is all it needs.
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check formatting
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "::error::these Go files are not gofmt-clean: $unformatted"
+            gofmt -d $unformatted
+            exit 1
+          fi
+          echo "✓ gofmt clean"
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Build both binaries
+        run: |
+          set -euo pipefail
+          mkdir -p bin
+          CGO_ENABLED=0 go build -trimpath -o bin/cofferd ./cmd/cofferd
+          CGO_ENABLED=0 go build -trimpath -o bin/keyring ./cmd/keyring
+          ./bin/cofferd -version
+          ./bin/keyring --version
+
+      - name: Test
+        run: go test ./...
+
+      - name: Lint shell scripts
+        run: shellcheck ci/*.sh
+
+      - name: Test under the race detector
+        run: go test -race ./...
+
+      - name: Smoke test
+        run: ./ci/smoke.sh
+
+      # -----------------------------------------------------------------
+      # Image: build and push the multi-arch server image used by deploy
+      # (and by tagged releases of the server).
+      # -----------------------------------------------------------------
       - name: Log in to Harbor Registry
         env:
           HARBOR_REGISTRY_URL: ${{ vars.HARBOR_REGISTRY_URL }}
@@ -161,20 +97,9 @@ jobs:
           EOF
           echo "DOCKER_CONFIG=${AUTH_DIR}" >> "${GITHUB_ENV}"
 
-      # Docker buildx is the canonical multi-arch builder: it resolves the
-      # correct base-image variant per architecture and pushes the manifest
-      # list itself. podman's multi-pipeline build was silently dropping one
-      # architecture from the manifest, which broke kubelet with
-      # ErrImagePull.
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      # Needed even though the build stage pins $BUILDPLATFORM and compiles
-      # natively on the runner for both targets. The final stage still runs
-      # `mkdir` and `apk add` under $TARGETPLATFORM, so the arm64 leg needs
-      # a binfmt handler. Explicit rather than relying on the runner image
-      # happening to ship one — that is what let a build look healthy while
-      # it was not.
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
         with:
@@ -186,8 +111,6 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
-          # Harbor rejects buildx's default OCI provenance attestations
-          # (unknown/unknown platform entries in the manifest list).
           provenance: false
           build-args: |
             VERSION=${{ github.sha }}
@@ -195,18 +118,6 @@ jobs:
             ${{ vars.HARBOR_REGISTRY_URL }}/${{ vars.HARBOR_PROJECT }}/${{ vars.IMAGE_NAME }}:latest
             ${{ vars.HARBOR_REGISTRY_URL }}/${{ vars.HARBOR_PROJECT }}/${{ vars.IMAGE_NAME }}:${{ github.sha }}
 
-      # A buildx push that silently produced one architecture reports
-      # success, and the failure then surfaces as `exec format error` on the
-      # platform that was missing — at runtime, in a pod, with a message
-      # that names neither the image nor the reason.
-      #
-      # The manifest checks below would NOT have caught the opposite bug:
-      # a per-leg manifest list can be perfectly correct while every leg
-      # ships the same binary architecture (e.g. a Dockerfile that forgets
-      # to set GOARCH while building on $BUILDPLATFORM). So the manifest is
-      # checked, and then the actual bytes are checked too — `file` reports
-      # the binary's machine type without needing to execute it, which is
-      # why this works for arm64 on an amd64 runner.
       - name: Verify the pushed image
         run: |
           set -euo pipefail
@@ -216,11 +127,6 @@ jobs:
           grep -q 'linux/arm64' manifest.txt
           echo "✅ Multi-arch manifest contains both amd64 and arm64"
 
-          # The daemon's own image pull gets a Cloudflare challenge from
-          # this Harbor — the daemon's request is not BuildKit's
-          # authenticated path. So both checks below run against files
-          # BuildKit exports, through the same auth as the push, instead
-          # of pulling with the daemon.
           docker buildx build \
             --platform linux/amd64 \
             --provenance=false \
@@ -249,14 +155,6 @@ jobs:
             exit 1
           fi
 
-          # Same files, executed: the only end-to-end check that can run in
-          # this job is to boot the actual shipped binary on a scratch
-          # database and run the identical `healthcheck` subcommand the
-          # Dockerfile's HEALTHCHECK names. A regression of that subcommand
-          # or of the Dockerfile's exec-form would not be caught by
-          # `docker inspect`, and a shell-based HEALTHCHECK would fail on an
-          # every-route probe in prod. Docker daemon create/run is still
-          # unavailable here — the daemon cannot pull from Harbor.
           export COFFER_MASTER_KEY="$(openssl rand -base64 32)"
           export COFFER_DB_DRIVER=sqlite
           export COFFER_SQLITE_PATH=/tmp/image-check.db
@@ -285,69 +183,19 @@ jobs:
           fi
           kill $HC_PID 2>/dev/null || true
 
-  # ---------------------------------------------------------------------
-  # release — a pushed v* tag becomes a GitHub release with both binaries
-  # attached, for every platform `make dist` builds.
-  # ---------------------------------------------------------------------
-  release:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    # After `build`, so a tag that fails its tests never publishes an
-    # artifact. Not after `image` or `deploy`: those are about this
-    # repository's own server, and making a release wait on a registry push
-    # and a second repository's commit means a Harbor hiccup silently
-    # withholds a CLI release that has nothing to do with either.
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
-
-    permissions:
-      # Needed to create the release and upload assets. Scoped to this job
-      # rather than the workflow, so the other jobs — which push to a
-      # registry and to another repository — cannot create releases at all.
-      contents: write
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      # The same program `make dist` runs. That is not tidiness: a Homebrew
-      # formula carries a literal sha256 for the tarball it downloads, and
-      # that checksum is only meaningful if the artifact is reproducible
-      # across machines. This writes the tarballs with a fixed timestamp,
-      # fixed numeric ownership and a fixed member order, and builds with
-      # -trimpath -buildvcs=false so nothing about this runner leaks in.
+      # -----------------------------------------------------------------
+      # Release: on a v* tag, build and publish the release packages.
+      # -----------------------------------------------------------------
       - name: Build release artifacts
-        id: artifacts
+        if: startsWith(github.ref, 'refs/tags/v')
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME}"
-          # mkdir first: tee opens its output file as the pipeline starts,
-          # which is before `go run` has finished compiling and created dist/.
-          # Without this the step fails on a fresh runner with "tee: dist/...:
-          # No such file or directory" — which reads like a missing
-          # artifact rather than a missing directory.
           mkdir -p dist
-          # Printed to stdout one "digest  name" line per artifact. Captured
-          # so the release notes carry the checksums inline — someone
-          # verifying a download should not have to open an attachment to
-          # find the number it is supposed to match.
           go run ./ci/release -version "$VERSION" -out dist | tee dist/digests.txt
 
-      # `tar -tzf` for what is inside, `file` for what each binary actually
-      # is, and one real execution for this runner's own platform.
-      #
-      # Executing only the native one is deliberate. `file` reads a binary's
-      # header without running it, which is the only way to check a foreign
-      # architecture from this runner — and running a foreign one would need
-      # binfmt, which the arm64 leg cannot be assumed to have. So: structure
-      # and architecture for all four, behaviour for one, and the sum is
-      # stronger than a manifest listing ever was.
-      - name: Verify the artifacts
+      - name: Verify release artifacts
+        if: startsWith(github.ref, 'refs/tags/v')
         run: |
           set -euo pipefail
           NATIVE="$(go env GOOS)/$(go env GOARCH)"
@@ -364,7 +212,6 @@ jobs:
               tar -tzf "$tgz"
               exit 1
             fi
-            # Both binaries, or the release ships a server with no client.
             for want in cofferd keyring; do
               if [ ! -f "$root/$want" ]; then
                 echo "::error::$os/$arch: no $want in $(basename "$tgz")"
@@ -374,13 +221,6 @@ jobs:
             done
 
             bin="$root/keyring"
-            # -E with an alternation, because `file` does not spell the
-            # architecture the same way on every host: it says "x86_64" for a
-            # Mach-O binary and "x86-64" for an ELF one, and "arm64" for the
-            # former and "aarch64" for the latter. A literal pattern pinned
-            # to one spelling fails on the other, which is the kind of check
-            # that passes on a Mac and fails in CI with a message about an
-            # architecture nobody changed.
             if ! file "$bin" | grep -qE "$pattern"; then
               echo "::error::$os/$arch has the wrong architecture:"
               file "$bin"
@@ -390,11 +230,6 @@ jobs:
             if [ "$os/$arch" = "$NATIVE" ]; then
               out="$("$bin" --version)"
               echo "  $os/$arch reports $out"
-              # The version stamped into the binary must be the tag. A
-              # release whose binaries say "dev" is untraceable in a bug
-              # report, and that is the exact failure the ldflag step in
-              # `build` exists to catch — here it is checked in the artifact
-              # that actually ships rather than in the one that was built.
               if [ "$out" != "$GITHUB_REF_NAME" ]; then
                 echo "::error::$os/$arch binary reports $out, want $GITHUB_REF_NAME"
                 exit 1
@@ -410,22 +245,10 @@ jobs:
           check linux  arm64 "aarch64"
           check linux  amd64 "x86[-_]64"
 
-      # The body is built with printf '%s\n' and single-quoted format strings
-      # rather than a block of `echo` lines.
-      #
-      # Markdown inline code is backticks, and a backtick inside a
-      # double-quoted bash string is a COMMAND SUBSTITUTION — the shell does
-      # not treat it as punctuation. An `echo "the \`keyring\` binary"` line
-      # therefore tries to run `keyring`, and a block of several of them fails
-      # with "unexpected EOF while looking for matching ``" — which names
-      # neither markdown nor the step that caused it. printf with single quotes
-      # has no such ambiguity, and the whole body is assembled as data.
-      - name: Publish the release
+      - name: Publish release packages
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # spelt out rather than assembled from other variables, so the
-          # download link in the notes is readable in the rendered workflow
-          # and cannot break if one of the pieces is renamed.
           releases: https://github.com/${{ github.repository }}/releases/download
         run: |
           set -euo pipefail
@@ -456,20 +279,9 @@ jobs:
             printf '%s\n' 'Install with Homebrew:'
             printf '%s\n' ''
             printf '%s\n' '```sh'
-            # A URL, deliberately NOT with --formula, and deliberately not the
-            # whole answer. Homebrew 7 removed URL installs for formulae — it
-            # wants a tap — and `--formula` on top of that turns the URL into a
-            # formula NAME to be searched for in the taps, failing with "No
-            # available formula with the name" and a list of unrelated
-            # formulae that names neither the URL nor this repository. Neither
-            # is a property of this release, so it is stated here rather than
-            # implied by a command that quietly cannot work.
-            printf '%s\n' \
-              '# Homebrew 7 requires a tap; it no longer installs formulae from a URL.'
-            printf 'brew tap-new %s                    # creates homebrew-coffer\n' \
-              "$GITHUB_REPOSITORY"
-            printf 'curl -sL https://raw.githubusercontent.com/%s/%s/Formula/coffer.rb \\\n' \
-              "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"
+            printf '%s\n' '# Homebrew 7 requires a tap; it no longer installs formulae from a URL.'
+            printf 'brew tap-new %s                    # creates homebrew-coffer\n' "$GITHUB_REPOSITORY"
+            printf 'curl -sL https://raw.githubusercontent.com/%s/%s/Formula/coffer.rb \\\n' "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"
             printf '%s\n' '  -o "$(brew --repository '"$GITHUB_REPOSITORY"')/Formula/coffer.rb"'
             printf 'brew install %s\n' "$GITHUB_REPOSITORY"
             printf '%s\n' '```'
@@ -485,42 +297,15 @@ jobs:
             --notes-file "$NOTES" \
             dist/*.tar.gz dist/SHA256SUMS
 
-  # ---------------------------------------------------------------------
-  # deploy — render, validate, commit. Everything after the image is up
-  # in the registry.
-  # ---------------------------------------------------------------------
-  deploy:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    needs: image
-
-    env:
-      SITE_NAME: ${{ vars.SITE_NAME }}
-      IMAGE_NAME: ${{ vars.IMAGE_NAME }}
-      DOMAIN_NAME: ${{ vars.DOMAIN_NAME }}
-      HARBOR_REGISTRY_URL: ${{ vars.HARBOR_REGISTRY_URL }}
-      HARBOR_PROJECT: ${{ vars.HARBOR_PROJECT }}
-
-    steps:
-      - uses: actions/checkout@v7
-
+      # -----------------------------------------------------------------
+      # Deploy: render and commit manifests to the deployment repo.
+      # -----------------------------------------------------------------
       - name: Checkout deployment-manifests repo
         uses: actions/checkout@v7
         with:
           repository: rahulkj/deployment-manifests
           token: ${{ secrets.DEPLOY_PAT }}
           path: deployment-manifests
-
-      # Needed for `go run ./ci validate-manifest`. Not redundant with the
-      # build job's — this is a different job on a different runner, and a
-      # validator that was never installed fails with "cannot find module
-      # providing package", which names a missing dependency rather than a
-      # missing step.
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
 
       - name: Install envsubst
         run: sudo apt-get update && sudo apt-get install -y gettext-base
@@ -534,24 +319,12 @@ jobs:
           DB_DRIVER: ${{ vars.DB_DRIVER }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           COFFER_MASTER_KEY: ${{ secrets.COFFER_MASTER_KEY }}
-          # Optional. Unset, envsubst renders an empty string, which cofferd
-          # reads as "no retired keys" — the steady state for a deployment
-          # that has never rotated.
           COFFER_OLD_KEYS: ${{ secrets.COFFER_OLD_KEYS }}
-          # Optional: unset, cofferd generates a bootstrap password and
-          # prints it once to the log. Present, it is used only when the
-          # users table is empty, so a stale value cannot reset an account.
           COFFER_ADMIN_PASSWORD: ${{ secrets.COFFER_ADMIN_PASSWORD }}
           COFFER_TOKEN_TTL: ${{ vars.COFFER_TOKEN_TTL }}
           VM_PLATFORM: ${{ vars.VM_PLATFORM }}
           PI_PLATFORM: ${{ vars.PI_PLATFORM }}
         run: |
-          # envsubst replaces an UNSET variable with an empty string, so a
-          # typo in a repository variable name would render a perfectly
-          # valid manifest with `image: ""` and get pushed. Refuse to render
-          # instead — and COFFER_MASTER_KEY deserves this most: an empty one
-          # is a Deployment that rolls and then exits, with the reason
-          # buried in a log nobody is watching.
           for v in SITE_NAME IMAGE DOMAIN_NAME DB_DRIVER DATABASE_URL COFFER_MASTER_KEY VM_PLATFORM PI_PLATFORM; do
             if [ -z "${!v}" ]; then
               echo "::error::\$$v is empty — check the matching repository variable/secret"
@@ -560,27 +333,8 @@ jobs:
           done
           cd deployment-manifests
           mkdir -p vm pi
-          # Two clusters, two rendered files. Only PLATFORM differs: the
-          # host is SITE_NAME.<platform>.DOMAIN_NAME, and each platform's
-          # context/kubeconfig is selected on deploy, so the same file body
-          # would collide on the same IngressRoute host otherwise.
           PLATFORM="$VM_PLATFORM" envsubst < ${{ github.workspace }}/k8s/deployment.yaml > vm/${{ vars.IMAGE_NAME }}-deployment.yaml
           PLATFORM="$PI_PLATFORM" envsubst < ${{ github.workspace }}/k8s/deployment.yaml > pi/${{ vars.IMAGE_NAME }}-deployment.yaml
-
-          # The last gate before the manifests repo gets either file. Once it
-          # is pushed, ArgoCD treats it as truth, so a broken manifest has to
-          # fail here — in a second — rather than minutes later as a sync
-          # error nobody is watching.
-          #
-          # It is a Go program rather than an inline script because the
-          # checks are the kind that read badly in shell: that the Service
-          # and the Deployment agree on labels, that the container opens the
-          # port the Service targets, that the envFrom references name the
-          # ConfigMap and Secret in the same file, that nothing survived
-          # envsubst. Each one applies cleanly and then serves nothing, so
-          # none of them is caught by `kubectl apply --dry-run=client`.
-          # Absolute path: this step has already `cd`'d into the
-          # deployment-manifests checkout.
           cd ${{ github.workspace }}
           go run ./ci validate-manifest deployment-manifests/vm/${{ vars.IMAGE_NAME }}-deployment.yaml
           go run ./ci validate-manifest deployment-manifests/pi/${{ vars.IMAGE_NAME }}-deployment.yaml
@@ -598,23 +352,14 @@ jobs:
             git push
           fi
 
-  cleanup:
-    name: 🧹 Cleanup Actions storage
-    needs: [build, image, release, deploy]
-    if: ${{ !cancelled() && !failure() }}
-    runs-on: ubuntu-latest
-    permissions:
-      actions: write
-      contents: read
-    steps:
-      - name: Delete artifacts of this run
+      - name: Cleanup run artifacts
+        if: always()
         uses: actions/github-script@v7
         with:
           script: |
             const runId = ${{ github.run_id }};
             const owner = context.repo.owner;
             const repo = context.repo.repo;
-            core.info(`Cleaning artifacts for run ${runId}`);
             let page = 1;
             while (true) {
               const { data } = await github.rest.actions.listWorkflowRunArtifacts({
@@ -622,7 +367,6 @@ jobs:
               });
               for (const artifact of data.artifacts) {
                 await github.rest.actions.deleteArtifact({ owner, repo, artifact_id: artifact.id });
-                core.info(`deleted artifact ${artifact.name} (${artifact.id}, ${artifact.size_in_bytes} bytes)`);
               }
               if (data.artifacts.length < 100) break;
               page++;

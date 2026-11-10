@@ -36,6 +36,8 @@ Environment:
   COFFER_LISTEN           address to listen on            (default :8080)
   COFFER_DB_DRIVER        "postgres" or "sqlite"          (default sqlite)
   DATABASE_URL            postgres connection string
+  COFFER_DB_MAX_OPEN_CONNS  postgres connection-pool ceiling (default 10)
+  COFFER_DB_MAX_IDLE_CONNS  postgres idle connections        (default 5)
   COFFER_SQLITE_PATH      sqlite file path                (default ./coffer.db)
   COFFER_MASTER_KEY       base64 32-byte key, REQUIRED
   COFFER_ACTIVE_KEY_ID    id the active key is stored under (default k1)
@@ -353,6 +355,27 @@ func openStore(ctx context.Context) (*store.Store, error) {
 	st, err := store.Open(ctx, driver, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
+	}
+	// A pool per replica multiplies. These overrides let an operator raise
+	// concurrency after checking Postgres max_connections, or shrink it when
+	// adding replicas, instead of editing the hard-coded default.
+	if driver == store.DriverPostgres {
+		if raw := strings.TrimSpace(os.Getenv("COFFER_DB_MAX_OPEN_CONNS")); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n <= 0 {
+				st.Close()
+				return nil, fmt.Errorf("COFFER_DB_MAX_OPEN_CONNS must be a positive integer, got %q", raw)
+			}
+			st.SetMaxOpenConns(n)
+		}
+		if raw := strings.TrimSpace(os.Getenv("COFFER_DB_MAX_IDLE_CONNS")); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 0 {
+				st.Close()
+				return nil, fmt.Errorf("COFFER_DB_MAX_IDLE_CONNS must be a non-negative integer, got %q", raw)
+			}
+			st.SetMaxIdleConns(n)
+		}
 	}
 	// The directory is created 0700 above, but the file itself is created by
 	// the driver under the process umask. Tighten it (and WAL/SHM siblings)

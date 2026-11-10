@@ -555,69 +555,57 @@ func (s *Server) handleListSecrets(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r.Context())
 	grants := grantsFrom(r.Context())
 
-	// Admin sees everything.
-	targets := []string{normalized}
-	if u.Role != store.RoleAdmin {
-		targets = listablePrefixes(u, grants)
-		if len(targets) == 0 {
-			// No read grants at all: an empty list, not an error. Answering
-			// 403 here would make a shell loop over prefixes noisy for a
-			// user who is simply new.
-			writeJSON(w, http.StatusOK, listResponse{Prefix: normalized, Recursive: recursive, Secrets: []metaResponse{}, Count: 0})
-			return
-		}
+	targets := listTargets(u, grants, normalized, recursive)
+	if len(targets) == 0 {
+		// No read grants overlapping the request: an empty list, not an
+		// error. Answering 403 here would make a shell loop over prefixes
+		// noisy for a user who is simply new.
+		writeJSON(w, http.StatusOK, listResponse{Prefix: normalized, Recursive: recursive, Secrets: []metaResponse{}, Count: 0})
+		return
 	}
 
-	seen := map[string]bool{}
-	var out []metaResponse
-	for _, t := range targets {
-		// Skip grants with no overlap with the requested prefix. `overlaps`
-		// is segment-aware, so a grant on /a does not pull in /ab, and a
-		// grant on /a does match a request for /a/b (the request is nested
-		// inside it) and vice versa.
-		if !overlaps(normalized, t) {
+	// One query for every target, not one per grant. Each target is a
+	// segment-aware, grant-intersected prefix; the loop below still checks
+	// every returned row against the requested prefix and the caller's grants.
+	secrets, err := s.store.ListSecretsForPrefixes(r.Context(), targets, recursive)
+	if err != nil {
+		s.log.Error("list secrets failed", "err", err, "prefix", normalized)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+
+	seen := make(map[string]bool, len(secrets))
+	out := make([]metaResponse, 0, len(secrets))
+	for _, sec := range secrets {
+		// Belt and braces: the query was scoped, but a grant on "/"
+		// returns everything, so each row is checked against the requested
+		// prefix and the caller's grants before it is shown.
+		if !overlaps(sec.Path, normalized) {
 			continue
 		}
-		secrets, err := s.store.ListSecrets(r.Context(), t, recursive)
-		if err != nil {
-			s.log.Error("list secrets failed", "err", err, "prefix", t)
-			writeError(w, http.StatusInternalServerError, "internal error")
-			return
+		if u.Role != store.RoleAdmin {
+			if _, acc := s.check(r.Context(), ActionRead, sec.Path); !acc.Allowed {
+				continue
+			}
 		}
-		for _, sec := range secrets {
-			// Belt and braces: the query was scoped, but a grant on "/"
-			// returns everything, so each row is checked against the
-			// requested prefix and the caller's grants before it is shown.
-			if !overlaps(sec.Path, normalized) {
-				continue
-			}
-			if u.Role != store.RoleAdmin {
-				if _, acc := s.check(r.Context(), ActionRead, sec.Path); !acc.Allowed {
-					continue
-				}
-			}
-			if seen[sec.Path] {
-				continue
-			}
-			if typeFilter != "" && sec.Type != typeFilter {
-				continue
-			}
-			seen[sec.Path] = true
-			out = append(out, metaResponse{
-				Path:      sec.Path,
-				Type:      sec.Type,
-				Version:   sec.Version,
-				Note:      sec.Note,
-				CreatedAt: sec.CreatedAt,
-				UpdatedAt: sec.UpdatedAt,
-				UpdatedBy: sec.UpdatedBy,
-			})
+		if seen[sec.Path] {
+			continue
 		}
+		if typeFilter != "" && sec.Type != typeFilter {
+			continue
+		}
+		seen[sec.Path] = true
+		out = append(out, metaResponse{
+			Path:      sec.Path,
+			Type:      sec.Type,
+			Version:   sec.Version,
+			Note:      sec.Note,
+			CreatedAt: sec.CreatedAt,
+			UpdatedAt: sec.UpdatedAt,
+			UpdatedBy: sec.UpdatedBy,
+		})
 	}
 
-	if out == nil {
-		out = []metaResponse{}
-	}
 	writeJSON(w, http.StatusOK, listResponse{
 		Prefix: normalized, Recursive: recursive, Secrets: out, Count: len(out),
 	})

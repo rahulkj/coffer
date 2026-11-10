@@ -49,6 +49,12 @@ export PLATFORM=vm                  # vm | pi — decides the ingress host prefi
 export DB_DRIVER=pg                 # pg in production; sqlite is local-dev only
 export DATABASE_URL='postgres://coffer:change-me@db-host:5432/coffer?sslmode=require'
 
+# Per-replica connection pool. The default is 10 open / 5 idle. Adding
+# replicas multiplies this, so lower it when scaling out rather than raising
+# max_connections on the database to match an unbounded client count.
+# export COFFER_DB_MAX_OPEN_CONNS=10
+# export COFFER_DB_MAX_IDLE_CONNS=5
+
 # -----------------------------------------------------------------------
 # Encryption keys
 # -----------------------------------------------------------------------

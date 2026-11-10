@@ -147,9 +147,9 @@ func TestMostSpecificGrantWins(t *testing.T) {
 	}
 }
 
-func TestListablePrefixes(t *testing.T) {
+func TestListTargets(t *testing.T) {
 	// Admin sees everything.
-	if got := listablePrefixes(admin(), nil); len(got) != 1 || got[0] != "/" {
+	if got := listTargets(admin(), nil, "/", true); len(got) != 1 || got[0] != "/" {
 		t.Errorf("admin listable = %v, want [/]", got)
 	}
 
@@ -161,7 +161,7 @@ func TestListablePrefixes(t *testing.T) {
 		{Prefix: "/team_c", CanRead: true, CanWrite: true},
 		{Prefix: "/team_d"}, // no permissions at all
 	}
-	got := listablePrefixes(user(), grants)
+	got := listTargets(user(), grants, "/", true)
 	want := []string{"/team_a", "/team_c"}
 	if len(got) != len(want) {
 		t.Fatalf("listable = %v, want %v", got, want)
@@ -172,10 +172,27 @@ func TestListablePrefixes(t *testing.T) {
 		}
 	}
 
-	if listablePrefixes(nil, grants) != nil {
+	// A request inside a grant narrows the query to the request itself.
+	if got := listTargets(user(), grants, "/team_a/prod", true); len(got) != 1 || got[0] != "/team_a/prod" {
+		t.Errorf("nested request targets = %v, want [/team_a/prod]", got)
+	}
+
+	// Nested targets collapse for a recursive listing: the broader query
+	// already covers the narrower one.
+	nested := []store.Grant{{Prefix: "/a", CanRead: true}, {Prefix: "/a/b", CanRead: true}}
+	if got := listTargets(user(), nested, "/", true); len(got) != 1 || got[0] != "/a" {
+		t.Errorf("recursive nested targets = %v, want [/a]", got)
+	}
+	// A non-recursive listing cannot collapse them: direct children of /a
+	// do not include direct children of /a/b.
+	if got := listTargets(user(), nested, "/", false); len(got) != 2 {
+		t.Errorf("non-recursive nested targets = %v, want both", got)
+	}
+
+	if listTargets(nil, grants, "/", true) != nil {
 		t.Error("anonymous should list nothing")
 	}
-	if got := listablePrefixes(user(), nil); len(got) != 0 {
+	if got := listTargets(user(), nil, "/", true); len(got) != 0 {
 		t.Errorf("user with no grants listable = %v, want none", got)
 	}
 }

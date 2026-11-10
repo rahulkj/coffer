@@ -30,6 +30,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	// Two drivers, one blank import each. modernc.org/sqlite is a pure-Go
@@ -59,6 +60,11 @@ type Store struct {
 	db      *sql.DB
 	driver  string
 	nowFunc func() time.Time
+
+	// rebound caches the Postgres rewrite of a query. Every call site passes
+	// the same handful of constant SQL strings, so this turns a per-query
+	// byte-by-byte scan into one map lookup on the hot path.
+	rebound sync.Map // map[string]string
 }
 
 // now returns the current UTC time in the format every timestamp column
@@ -146,6 +152,23 @@ func (s *Store) Close() error { return s.db.Close() }
 // Driver reports which dialect is in use, for the health endpoint and logs.
 func (s *Store) Driver() string { return s.driver }
 
+// SetMaxOpenConns overrides the pool ceiling. It exists so the deployment can
+// raise Postgres concurrency without every replica assuming the same hard-coded
+// number — more replicas should not silently multiply the connection count past
+// the database's max_connections.
+func (s *Store) SetMaxOpenConns(n int) {
+	if n > 0 {
+		s.db.SetMaxOpenConns(n)
+	}
+}
+
+// SetMaxIdleConns overrides the idle pool size.
+func (s *Store) SetMaxIdleConns(n int) {
+	if n >= 0 {
+		s.db.SetMaxIdleConns(n)
+	}
+}
+
 // Ping checks the database is reachable. Used by /readyz, which must answer
 // 503 rather than 200 while the database is down.
 func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
@@ -159,6 +182,9 @@ func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
 func (s *Store) rebind(query string) string {
 	if s.driver != DriverPostgres {
 		return query
+	}
+	if cached, ok := s.rebound.Load(query); ok {
+		return cached.(string)
 	}
 	var b strings.Builder
 	b.Grow(len(query) + 8)
@@ -204,7 +230,9 @@ func (s *Store) rebind(query string) string {
 			b.WriteByte(c)
 		}
 	}
-	return b.String()
+	bound := b.String()
+	s.rebound.Store(query, bound)
+	return bound
 }
 
 // ---------------------------------------------------------------------------
@@ -313,7 +341,7 @@ func schemaFor(driver string) string {
 		autoInc = "BIGSERIAL PRIMARY KEY"
 	}
 
-	return fmt.Sprintf(`
+	schema := fmt.Sprintf(`
 CREATE TABLE IF NOT EXISTS users (
     id            TEXT PRIMARY KEY,
     username      TEXT NOT NULL UNIQUE,
@@ -389,15 +417,26 @@ CREATE TABLE IF NOT EXISTS audit_log (
     outcome     TEXT NOT NULL
 );
 
--- The audit log is append-only and read newest-first, so this index is what
--- keeps the audit listing a range scan rather than a sort.
+-- The audit log is append-only and read newest-first. The pair index keeps
+-- actor-filtered listings a range scan ending at the LIMIT instead of a
+-- scan plus sort. idx_audit_at remains for time-based retention queries.
+CREATE INDEX IF NOT EXISTS idx_audit_actor_id ON audit_log (actor, id);
 CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log (at);
-CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit_log (actor);
-CREATE INDEX IF NOT EXISTS idx_secrets_updated ON secrets (updated_at);
-CREATE INDEX IF NOT EXISTS idx_secret_versions_path ON secret_versions (path, version);
 CREATE INDEX IF NOT EXISTS idx_tokens_user ON tokens (user_id);
 CREATE INDEX IF NOT EXISTS idx_tokens_expires ON tokens (expires_at);
 `, blob, autoInc)
+
+	// Postgres' default collation cannot use the primary-key btree for a
+	// `path LIKE '/prefix/%'` predicate. text_pattern_ops makes segment-aware
+	// listings a range scan instead of a full scan. It is Postgres-only:
+	// SQLite already uses the primary key for a prefix pattern and has no
+	// operator classes.
+	if driver == DriverPostgres {
+		schema += `
+CREATE INDEX IF NOT EXISTS idx_secrets_path_pattern ON secrets (path text_pattern_ops);
+`
+	}
+	return schema
 }
 
 // Migrate applies the schema. It is idempotent — every statement is
@@ -418,6 +457,21 @@ func (s *Store) Migrate(ctx context.Context) error {
 		}
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("migrate: %w\nstatement: %s", err, stmt)
+		}
+	}
+
+	// Indexes that only cost writes. `idx_secret_versions_path` duplicated
+	// the (path, version) primary key, `idx_secrets_updated` backed no query,
+	// and `idx_audit_actor` is a prefix of idx_audit_actor_id. CREATE INDEX
+	// IF NOT EXISTS cannot remove an index an older binary created, so the
+	// drops run explicitly; DROP IF EXISTS is a no-op on a fresh store.
+	for _, idx := range []string{
+		"idx_secret_versions_path",
+		"idx_secrets_updated",
+		"idx_audit_actor",
+	} {
+		if _, err := s.db.ExecContext(ctx, "DROP INDEX IF EXISTS "+idx); err != nil {
+			return fmt.Errorf("migrate: drop index %s: %w", idx, err)
 		}
 	}
 

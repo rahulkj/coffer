@@ -779,6 +779,8 @@ cofferd -version        print version
 | `COFFER_LISTEN` | `:8080` | listen address |
 | `COFFER_DB_DRIVER` | `sqlite` | `postgres` or `sqlite` |
 | `DATABASE_URL` | — | required when the driver is `postgres` |
+| `COFFER_DB_MAX_OPEN_CONNS` | `10` | Postgres pool ceiling per replica; raise only after checking `max_connections` |
+| `COFFER_DB_MAX_IDLE_CONNS` | `5` | Postgres idle connections per replica |
 | `COFFER_SQLITE_PATH` | `./coffer.db` | SQLite file path |
 | `COFFER_MASTER_KEY` | — | **required** — base64 of exactly 32 bytes |
 | `COFFER_ACTIVE_KEY_ID` | `k1` | id the active key is stored under |

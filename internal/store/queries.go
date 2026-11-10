@@ -341,6 +341,90 @@ func (s *Store) TokenByHash(ctx context.Context, hash string) (*Token, error) {
 	return &t, nil
 }
 
+// AuthByTokenHash resolves a bearer token to its token, user and grants in one
+// round trip.
+//
+// This is the hottest query in the server: every authenticated request calls
+// it. Done as three separate statements (token, user, grants) it costs three
+// sequential round trips to Postgres before the handler does any work of its
+// own. The LEFT JOIN returns one row per grant — or a single row with NULL
+// grants for a user who has none — so the identity is assembled without a
+// second query, and the ORDER BY preserves the longest-prefix-first invariant
+// authorize() depends on.
+func (s *Store) AuthByTokenHash(ctx context.Context, hash string) (*Token, *User, []Grant, error) {
+	rows, err := s.db.QueryContext(ctx, s.rebind(`
+		SELECT t.id, t.user_id, t.token_hash, t.created_at, t.expires_at, t.last_used_at, t.revoked,
+		       u.id, u.username, u.role, u.disabled, u.created_at, u.updated_at,
+		       g.user_id, g.prefix, g.can_read, g.can_write, g.created_at
+		FROM tokens t
+		JOIN users u ON u.id = t.user_id
+		LEFT JOIN grants g ON g.user_id = u.id
+		WHERE t.token_hash = ?
+		ORDER BY LENGTH(g.prefix) DESC, g.prefix ASC`), hash)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("auth lookup: %w", err)
+	}
+	defer rows.Close()
+
+	var (
+		tok          Token
+		user         User
+		tokenCreated string
+		tokenExpires string
+		lastUsed     sql.NullString
+		revoked      int
+		userRole     string
+		userDisabled int
+		userCreated  string
+		userUpdated  string
+		gUserID      sql.NullString
+		gPrefix      sql.NullString
+		gRead        sql.NullInt64
+		gWrite       sql.NullInt64
+		gCreated     sql.NullString
+		found        bool
+		grants       []Grant
+	)
+	for rows.Next() {
+		if err := rows.Scan(
+			&tok.ID, &tok.UserID, &tok.TokenHash,
+			&tokenCreated, &tokenExpires, &lastUsed, &revoked,
+			&user.ID, &user.Username, &userRole,
+			&userDisabled, &userCreated, &userUpdated,
+			&gUserID, &gPrefix, &gRead, &gWrite, &gCreated,
+		); err != nil {
+			return nil, nil, nil, fmt.Errorf("scan auth identity: %w", err)
+		}
+		if !found {
+			tok.CreatedAt = parseTime(tokenCreated)
+			tok.ExpiresAt = parseTime(tokenExpires)
+			tok.LastUsedAt = parseNullTime(lastUsed)
+			tok.Revoked = revoked != 0
+			user.Role = Role(userRole)
+			user.Disabled = userDisabled != 0
+			user.CreatedAt = parseTime(userCreated)
+			user.UpdatedAt = parseTime(userUpdated)
+			found = true
+		}
+		if gPrefix.Valid {
+			grants = append(grants, Grant{
+				UserID:    gUserID.String,
+				Prefix:    gPrefix.String,
+				CanRead:   gRead.Int64 != 0,
+				CanWrite:  gWrite.Int64 != 0,
+				CreatedAt: parseTime(gCreated.String),
+			})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, nil, fmt.Errorf("auth lookup: %w", err)
+	}
+	if !found {
+		return nil, nil, nil, ErrNotFound
+	}
+	return &tok, &user, grants, nil
+}
+
 // TouchToken records last use, for `keyring whoami` and for spotting a token
 // that is still live somewhere it should not be.
 //
@@ -568,49 +652,68 @@ func (s *Store) GetSecretVersions(ctx context.Context, path string, limit int) (
 // restricts to direct children, so `keyring ls` shows a tree rather than a
 // flat dump of everything.
 func (s *Store) ListSecrets(ctx context.Context, prefix string, recursive bool) ([]SecretMeta, error) {
-	// The prefix is matched with LIKE, so the wildcards a path may legally
-	// contain are escaped. `%` and `_` are both valid path characters, and
-	// an unescaped `_` matches any byte — a listing that reports secrets
-	// which are not there.
-	like := escapeLike(prefix)
+	return s.ListSecretsForPrefixes(ctx, []string{prefix}, recursive)
+}
 
-	// Segment-aware matching, in SQL, matching paths.Match.
-	//
-	// A plain `path LIKE '/services%'` is a STRING prefix and lets
-	// `/servicesX/other` in — one service's listing showing another's
-	// secrets. The correct form is `path = prefix` OR `path LIKE
-	// prefix + '/%'`, which is what each branch builds.
-	//
-	// The non-recursive branch additionally excludes grandchildren, and its
-	// exclusion must be `prefix/%/%` rather than `prefix%/%`: with the
-	// latter, `%` swallows the first slash, so every direct child matches
-	// the exclusion too and the query returns nothing.
+// ListSecretsForPrefixes is ListSecrets for several grant roots at once.
+//
+// A non-admin listing used to issue one query per read grant. Each query is
+// cheap, but they are sequential round trips: a user with ten grants paid ten
+// of them for one `keyring ls`. The same segment-aware predicates are OR'd
+// together here, and the handler still re-checks every row against the
+// requested prefix and the caller's grants before returning it.
+func (s *Store) ListSecretsForPrefixes(ctx context.Context, prefixes []string, recursive bool) ([]SecretMeta, error) {
 	const projection = `
 		SELECT path, type, version, key_id, note, created_at, updated_at, updated_by
 		FROM secrets`
 
 	var (
-		where string
-		args  []any
+		clauses []string
+		args    []any
 	)
-	switch {
-	case prefix == "/" && recursive:
-		// Root prefix: every path begins with `/`.
-		where = ` WHERE path LIKE ? ESCAPE '\'`
-		args = []any{like + "%"}
-	case prefix == "/":
-		where = ` WHERE path LIKE ? ESCAPE '\' AND path NOT LIKE ? ESCAPE '\'`
-		args = []any{like + "%", like + "%/%"}
-	case recursive:
-		where = ` WHERE path = ? OR path LIKE ? ESCAPE '\'`
-		args = []any{prefix, like + "/%"}
-	default:
-		where = ` WHERE path = ? OR (path LIKE ? ESCAPE '\' AND path NOT LIKE ? ESCAPE '\')`
-		args = []any{prefix, like + "/%", like + "/%/%"}
+	seen := make(map[string]bool, len(prefixes))
+	for _, prefix := range prefixes {
+		if prefix == "" || seen[prefix] {
+			continue
+		}
+		seen[prefix] = true
+
+		// The prefix is matched with LIKE, so the wildcards a path may legally
+		// contain are escaped. `%` and `_` are both valid path characters, and
+		// an unescaped `_` matches any byte — a listing that reports secrets
+		// which are not there.
+		like := escapeLike(prefix)
+
+		// Segment-aware matching, in SQL, matching paths.Match.
+		//
+		// A plain `path LIKE '/services%'` is a STRING prefix and lets
+		// `/servicesX/other` in. The correct form is `path = prefix` OR
+		// `path LIKE prefix + '/%'`, which is what each branch builds. The
+		// non-recursive branch additionally excludes grandchildren with
+		// `prefix/%/%`; `prefix%/%` would let `%` swallow the first slash and
+		// match every direct child too.
+		switch {
+		case prefix == "/" && recursive:
+			// Root prefix: every path begins with `/`.
+			clauses = append(clauses, `path LIKE ? ESCAPE '\'`)
+			args = append(args, like+"%")
+		case prefix == "/":
+			clauses = append(clauses, `path LIKE ? ESCAPE '\' AND path NOT LIKE ? ESCAPE '\'`)
+			args = append(args, like+"%", like+"%/%")
+		case recursive:
+			clauses = append(clauses, `(path = ? OR path LIKE ? ESCAPE '\')`)
+			args = append(args, prefix, like+"/%")
+		default:
+			clauses = append(clauses, `(path = ? OR (path LIKE ? ESCAPE '\' AND path NOT LIKE ? ESCAPE '\'))`)
+			args = append(args, prefix, like+"/%", like+"/%/%")
+		}
+	}
+	if len(clauses) == 0 {
+		return nil, nil
 	}
 
 	rows, err := s.db.QueryContext(ctx,
-		s.rebind(projection+where+` ORDER BY path`), args...)
+		s.rebind(projection+" WHERE ("+strings.Join(clauses, " OR ")+`) ORDER BY path`), args...)
 	if err != nil {
 		return nil, fmt.Errorf("list secrets: %w", err)
 	}

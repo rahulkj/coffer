@@ -314,6 +314,103 @@ func TestTokenLifecycle(t *testing.T) {
 	}
 }
 
+// AuthByTokenHash is the hot path: one query must return the token, its user
+// and every grant. A regression that silently drops the grants would lock out
+// every non-admin, and one that returns them in the wrong order would let a
+// broad grant shadow a narrow one at authorize().
+func TestAuthByTokenHash(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+
+	if err := s.CreateUser(ctx, &User{ID: "u1", Username: "alice", PasswordHash: "h", Role: RoleUser}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReplaceGrants(ctx, "u1", []Grant{
+		{Prefix: "/", CanRead: true},
+		{Prefix: "/services", CanRead: true, CanWrite: true},
+		{Prefix: "/services/api/db", CanRead: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := s.CreateToken(ctx, &Token{ID: "t1", UserID: "u1", TokenHash: "hash1",
+		CreatedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+
+	tok, user, grants, err := s.AuthByTokenHash(ctx, "hash1")
+	if err != nil {
+		t.Fatalf("AuthByTokenHash: %v", err)
+	}
+	if tok.ID != "t1" || tok.UserID != "u1" || tok.Revoked {
+		t.Errorf("token = %+v", tok)
+	}
+	if !tok.ExpiresAt.Equal(now.Add(time.Hour)) {
+		t.Errorf("expires = %v", tok.ExpiresAt)
+	}
+	if user.ID != "u1" || user.Username != "alice" || user.Role != RoleUser || user.Disabled {
+		t.Errorf("user = %+v", user)
+	}
+	if len(grants) != 3 {
+		t.Fatalf("grants = %d, want 3", len(grants))
+	}
+	// Longest-prefix-first, the order authorize depends on.
+	if grants[0].Prefix != "/services/api/db" || grants[len(grants)-1].Prefix != "/" {
+		t.Errorf("grant order = %v, want longest first", grantPrefixes(grants))
+	}
+	if !grants[1].CanWrite {
+		t.Errorf("write permission lost in the join: %+v", grants[1])
+	}
+
+	// A user with no grants still resolves — the LEFT JOIN yields one row
+	// with NULL grant columns, and the caller must get the identity, not an
+	// empty result. Without this, `keyring whoami` would 401 a fresh user.
+	if err := s.CreateUser(ctx, &User{ID: "u2", Username: "bob", PasswordHash: "h", Role: RoleUser}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateToken(ctx, &Token{ID: "t2", UserID: "u2", TokenHash: "hash2",
+		CreatedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	_, bob, bobGrants, err := s.AuthByTokenHash(ctx, "hash2")
+	if err != nil {
+		t.Fatalf("AuthByTokenHash no grants: %v", err)
+	}
+	if bob.Username != "bob" {
+		t.Errorf("user = %+v, want bob", bob)
+	}
+	if len(bobGrants) != 0 {
+		t.Errorf("grants = %v, want none", grantPrefixes(bobGrants))
+	}
+
+	// An unknown token is ErrNotFound, the same answer a wrong token gets.
+	if _, _, _, err := s.AuthByTokenHash(ctx, "deadbeef"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown token = %v, want ErrNotFound", err)
+	}
+
+	// Revocation and disabling are visible on the same path.
+	if err := s.RevokeToken(ctx, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	tok, _, _, err = s.AuthByTokenHash(ctx, "hash1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !tok.Revoked {
+		t.Error("revoked token reported live")
+	}
+	if err := s.SetDisabled(ctx, "u2", true); err != nil {
+		t.Fatal(err)
+	}
+	_, bob, _, err = s.AuthByTokenHash(ctx, "hash2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bob.Disabled {
+		t.Error("disabled user reported enabled")
+	}
+}
+
 // PurgeExpiredTokens removes only what has expired, so a live token can
 // never be swept up by housekeeping.
 func TestPurgeExpiredTokens(t *testing.T) {
@@ -601,6 +698,87 @@ func TestListSecretsEscapesWildcards(t *testing.T) {
 	}
 }
 
+// ListSecretsForPrefixes is the batched form used by a non-admin listing.
+// The union must be exact: no path outside the requested prefixes, no
+// duplicate for overlapping targets, and the same segment/depth rules as the
+// single-prefix call.
+func TestListSecretsForPrefixes(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+
+	paths := []string{
+		"/team_a",
+		"/team_a/prod/db",
+		"/team_a/prod/db/password",
+		"/team_a/staging/key",
+		"/team_b",
+		"/team_b/api/key",
+		"/team_bX/other",
+		"/personal/key",
+	}
+	for i, p := range paths {
+		sec := &Secret{SecretMeta: SecretMeta{Path: p, KeyID: "k1"},
+			WrappedDEK: []byte{1}, Nonce: []byte{2}, Ciphertext: []byte{byte(i)}}
+		if err := s.PutSecret(ctx, sec, "alice"); err != nil {
+			t.Fatalf("PutSecret %s: %v", p, err)
+		}
+	}
+
+	recursive, err := s.ListSecretsForPrefixes(ctx, []string{"/team_a", "/team_b"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"/team_a", "/team_a/prod/db", "/team_a/prod/db/password",
+		"/team_a/staging/key", "/team_b", "/team_b/api/key"}
+	if got := pathsOf(recursive); !equal(got, want) {
+		t.Errorf("recursive = %v, want %v", got, want)
+	}
+
+	// Nested targets are deduplicated even if the caller passes both.
+	recursive, err = s.ListSecretsForPrefixes(ctx, []string{"/team_a", "/team_a/prod"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = []string{"/team_a", "/team_a/prod/db", "/team_a/prod/db/password", "/team_a/staging/key"}
+	if got := pathsOf(recursive); !equal(got, want) {
+		t.Errorf("nested recursive = %v, want %v", got, want)
+	}
+
+	// Non-recursive: direct children of each target only.
+	direct, err := s.ListSecretsForPrefixes(ctx, []string{"/team_a", "/team_b"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = []string{"/team_a", "/team_b"}
+	if got := pathsOf(direct); !equal(got, want) {
+		t.Errorf("direct = %v, want %v", got, want)
+	}
+
+	// A string sibling (/team_bX) never leaks into /team_b.
+	for _, m := range recursive {
+		if m.Path == "/team_bX/other" || m.Path == "/personal/key" {
+			t.Errorf("unexpected path %q in multi-prefix listing", m.Path)
+		}
+	}
+
+	// No targets, or duplicates only, is an empty result rather than a
+	// query with an empty WHERE — which would list every secret.
+	empty, err := s.ListSecretsForPrefixes(ctx, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(empty) != 0 {
+		t.Errorf("nil prefixes = %v, want none", pathsOf(empty))
+	}
+	empty, err = s.ListSecretsForPrefixes(ctx, []string{"", ""}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(empty) != 0 {
+		t.Errorf("blank prefixes = %v, want none", pathsOf(empty))
+	}
+}
+
 // A listing must never carry ciphertext. This is asserted from the type —
 // SecretMeta has no ciphertext fields — but also from the wire, because a
 // future change that widens the projection would otherwise ship silently.
@@ -834,6 +1012,14 @@ func pathsOf(ms []SecretMeta) []string {
 	out := make([]string, len(ms))
 	for i, m := range ms {
 		out[i] = m.Path
+	}
+	return out
+}
+
+func grantPrefixes(gs []Grant) []string {
+	out := make([]string, len(gs))
+	for i, g := range gs {
+		out[i] = g.Prefix
 	}
 	return out
 }

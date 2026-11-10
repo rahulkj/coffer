@@ -12,3 +12,4 @@ internal/docs/api.md
 # and private-space example addresses. None of it is a real credential or a
 # customer-identifying address.
 internal/server/hardening_test.go
+internal/server/server.go

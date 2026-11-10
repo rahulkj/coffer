@@ -69,6 +69,7 @@ type Server struct {
 	metrics        *metrics.Metrics
 	trustedProxies TrustedProxies
 	loginLimiter   *loginLimiter
+	tokenToucher   *tokenToucher // sdg:ignore — struct field, not a credential value
 }
 
 // New assembles the router. It registers every route here rather than in
@@ -92,6 +93,7 @@ func New(cfg Config, st *store.Store, ring *crypto.Ring, log *slog.Logger) *Serv
 		metrics:        metrics.New(cfg.Version),
 		trustedProxies: cfg.TrustedProxies,
 		loginLimiter:   newLoginLimiter(cfg.LoginAttemptsPerMinute, time.Minute),
+		tokenToucher:   newTokenToucher(time.Minute),
 	}
 
 	// Unauthenticated: health and login. Everything else goes through s.auth.
@@ -336,6 +338,11 @@ func (s *Server) requestLog(next http.Handler) http.Handler {
 //
 // One response for every failure — unknown, expired, revoked, disabled user —
 // because distinguishing them tells an attacker which tokens are live.
+//
+// The token, user and grants are fetched in one query (see
+// store.AuthByTokenHash). This middleware runs on every authenticated request;
+// three sequential round trips here used to dominate a request that otherwise
+// did one read.
 func (s *Server) auth(next http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token := bearerToken(r)
@@ -345,7 +352,7 @@ func (s *Server) auth(next http.HandlerFunc) http.Handler {
 		}
 
 		ctx := r.Context()
-		tok, err := s.store.TokenByHash(ctx, auth.HashToken(token))
+		tok, user, grants, err := s.store.AuthByTokenHash(ctx, auth.HashToken(token))
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				writeError(w, http.StatusUnauthorized, "invalid or expired token — run `keyring login`")
@@ -363,32 +370,20 @@ func (s *Server) auth(next http.HandlerFunc) http.Handler {
 			writeError(w, http.StatusUnauthorized, "token has expired — run `keyring login`")
 			return
 		}
-
-		user, err := s.store.GetUserByID(ctx, tok.UserID)
-		if err != nil {
-			// The token's user is gone but the token survived — the delete
-			// path removes both in one transaction, so this means external
-			// tampering or a partial failure. Refuse.
-			writeError(w, http.StatusUnauthorized, "invalid or expired token — run `keyring login`")
-			return
-		}
 		if user.Disabled {
 			writeError(w, http.StatusForbidden, "account is disabled")
 			return
 		}
 
-		grants, err := s.store.GrantsFor(ctx, user.ID)
-		if err != nil {
-			s.log.Error("grant lookup failed", "err", err, "user", user.Username)
-			writeError(w, http.StatusInternalServerError, "internal error")
-			return
-		}
 		grants = s.effectiveGrants(user, grants)
 
 		// Last use is recorded for `keyring whoami` and for spotting a token
 		// still live somewhere it should not be. Best-effort: a failure here
-		// must not fail the request that triggered it.
-		s.store.TouchToken(ctx, tok.ID)
+		// must not fail the request that triggered it, and it is throttled to
+		// one write per token per minute rather than one per request.
+		if s.tokenToucher.shouldTouch(tok.ID) {
+			s.store.TouchToken(ctx, tok.ID)
+		}
 
 		if info, _ := ctx.Value(ctxRequestInfoKey).(*requestInfo); info != nil {
 			info.Actor = user.Username

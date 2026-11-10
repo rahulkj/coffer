@@ -240,23 +240,70 @@ func (s *Server) effectiveGrants(u *store.User, explicit []store.Grant) []store.
 	return out
 }
 
-// listFilter returns the prefixes a user may list under, so a listing is
-// never "everything, then filter in the handler".
+// listTargets returns the prefixes a listing should query.
 //
-// Returning the intersection matters: a user with a grant only on
-// `/team_a` who asks for `/` must see `/team_a`, not everything. The
-// caller intersects the results of this with the requested prefix.
-func listablePrefixes(user *store.User, grants []store.Grant) []string {
+// For a non-admin each readable grant is intersected with the requested
+// prefix: the narrower of the two is the target. That is also what makes a
+// non-recursive listing of `/team_a/prod` query that subtree rather than the
+// grant root and then filter a tree that never contained it.
+//
+// Nested targets are collapsed when recursive, because the broader query
+// already covers the narrower one. For a non-recursive listing they stay
+// separate: a query for direct children of `/a` does not include the direct
+// children of `/a/b`.
+func listTargets(user *store.User, grants []store.Grant, requested string, recursive bool) []string {
 	if user == nil {
 		return nil
 	}
 	if user.Role == store.RoleAdmin {
-		return []string{"/"}
+		return []string{requested}
 	}
+
+	seen := make(map[string]bool, len(grants))
 	var out []string
 	for _, g := range grants {
-		if g.CanRead {
-			out = append(out, g.Prefix)
+		if !g.CanRead {
+			continue
+		}
+		var target string
+		switch {
+		case paths.Match(requested, g.Prefix):
+			// The request is inside the grant, so it is the narrower one.
+			target = requested
+		case paths.Match(g.Prefix, requested):
+			// The grant is inside the request, so it is the narrower one.
+			target = g.Prefix
+		default:
+			continue
+		}
+		if seen[target] {
+			continue
+		}
+		seen[target] = true
+		out = append(out, target)
+	}
+	if recursive {
+		out = collapseNested(out)
+	}
+	return out
+}
+
+// collapseNested removes a prefix covered by another prefix in the set.
+func collapseNested(prefixes []string) []string {
+	out := make([]string, 0, len(prefixes))
+	for i, p := range prefixes {
+		nested := false
+		for j, other := range prefixes {
+			if i == j {
+				continue
+			}
+			if paths.Match(p, other) {
+				nested = true
+				break
+			}
+		}
+		if !nested {
+			out = append(out, p)
 		}
 	}
 	return out

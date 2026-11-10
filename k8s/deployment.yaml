@@ -83,6 +83,13 @@ data:
   # below runs two.
   COFFER_DB_DRIVER: "$DB_DRIVER"
 
+  # Every replica opens its own pool, so the connection count against
+  # Postgres is replicas x COFFER_DB_MAX_OPEN_CONNS. The defaults are 10/5;
+  # they are stated here so scaling out is a deliberate change to this number
+  # (or to Postgres max_connections) rather than an invisible multiplication.
+  COFFER_DB_MAX_OPEN_CONNS: "10"
+  COFFER_DB_MAX_IDLE_CONNS: "5"
+
   # Info, not debug. Every secret access is already recorded in the audit
   # table with actor, path and outcome, so request-level logging adds volume
   # without adding facts; debug is there for diagnosing a specific problem
