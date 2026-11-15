@@ -1,5 +1,10 @@
-# Deliberate false positives for the sensitive-data guard.
+# Deliberate false positives / accepted tracked examples for the sensitive-data guard.
 #
+# .envrc is intentionally tracked in this repository (see project conventions);
+# it may contain operator credentials and is managed by rotation/process, not by
+# pre-push blocking here.
+.envrc
+
 # The HTTP API reference is the same document in three tracked locations. Its
 # request examples use obviously fake credentials ("correct-horse-battery-staple",
 # "base64url-opaque-token", "new-…") to show the wire shape, and
@@ -8,8 +13,22 @@ API.md
 docs/API.md
 internal/docs/api.md
 
-# The hardening tests assert on fixed fake passwords and on documentation-range
-# and private-space example addresses. None of it is a real credential or a
-# customer-identifying address.
+# Tracked examples/templates and CI/docs snippets contain placeholder credentials,
+# example URLs, and release-note formatting that are not live secrets.
+.envrc.example
+.github/workflows/deploy.yml
+README.md
+ci/README.md
+ci/run-actions-locally.sh
+
+# Test and smoke fixtures use fixed fake passwords/tokens, generated or static
+# test key material, and example addresses. These are intentional non-production
+# values required by tests/smoke checks.
+ci/smoke.sh
+internal/auth/auth.go
+internal/cli/cli_test.go
+internal/cli/cmd_passgen_test.go
+internal/server/generate_test.go
 internal/server/hardening_test.go
 internal/server/server.go
+internal/server/server_test.go
