@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Coffer Diagrams</title>
+  <link rel="stylesheet" href="../css/styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-wrap">
+      <a class="brand" href="../index.html"><span class="brand-mark">C</span><span>Coffer</span></a>
+      <nav aria-label="Primary">
+        <ul>
+          <li><a data-page="index.html" href="../index.html">Home</a></li>
+          <li><a data-page="api.html" href="api.html">API Docs</a></li>
+          <li><a data-page="architecture.html" href="architecture.html">Architecture</a></li>
+          <li><a data-page="diagrams.html" href="diagrams.html">Diagrams</a></li>
+          <li><a data-page="workflows.html" href="workflows.html">Workflows</a></li>
+          <li><a data-page="comparison.html" href="comparison.html">Comparison</a></li>
+          <li><a data-page="releases.html" href="releases.html">Release Notes</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page">
+    <div class="container">
+      <div class="page-header">
+        <div class="kicker">Visual reference</div>
+        <h1>Sequence &amp; System Diagrams</h1>
+        <p class="lead">High-level diagrams for authentication, secret operations, server-side generation, and CI/CD deployment flows. Rendered with Mermaid in-browser.</p>
+      </div>
+
+      <section class="card section">
+        <h2>System context</h2>
+        <pre class="mermaid">
+flowchart LR
+  User[Operator / Developer] -->|keyring CLI| CLI[keyring]
+  App[Service / Automation] -->|HTTP JSON + Bearer token| API[cofferd API]
+  CLI -->|HTTP JSON| API
+  API --> Auth[Auth &amp; AuthZ\nArgon2id, tokens, prefix grants]
+  API --> Crypto[Crypto Ring\nEnvelope encryption, AAD=path]
+  API --> Store[(Store\nPostgres or SQLite)]
+  Store --> Data[Users, grants, tokens,\nencrypted secrets/versions, audit]
+  CI[CI/CD Pipeline] -->|build/test/image/release| Reg[Registry / Releases]
+  CI -->|render + validate manifests| GitOps[deployment-manifests repo]
+  GitOps --> K8s[Kubernetes clusters]
+  Reg --> K8s
+        </pre>
+      </section>
+
+      <section class="card section">
+        <h2>Login and token issuance</h2>
+        <pre class="mermaid">
+sequenceDiagram
+  autonumber
+  actor U as User
+  participant K as keyring
+  participant S as cofferd
+  participant D as Store
+
+  U->>K: keyring login --user admin
+  K->>S: POST /api/v1/auth/login {username,password}
+  S->>D: Lookup user + verify Argon2id hash
+  alt valid credentials and enabled
+    S->>D: Mint/store token hash + expiry
+    S-->>K: 200 {token, expires_at, user}
+    K-->>U: Session stored locally
+  else invalid credentials
+    S-->>K: 401 invalid username or password
+  else rate limited
+    S-->>K: 429 + Retry-After
+  end
+        </pre>
+      </section>
+
+      <section class="card section">
+        <h2>Write secret (PUT) with envelope encryption</h2>
+        <pre class="mermaid">
+sequenceDiagram
+  autonumber
+  actor U as User/Automation
+  participant K as keyring/API client
+  participant S as cofferd
+  participant A as AuthZ
+  participant C as Crypto Ring
+  participant D as Store
+
+  U->>K: set /services/api/db/password
+  K->>S: PUT /api/v1/secrets/{path} + Bearer token
+  S->>A: Validate token + authorize write on path
+  A-->>S: allowed (most-specific grant/admin)
+  S->>S: Validate path/type/body schema
+  S->>C: Seal(path as AAD, plaintext)
+  C-->>S: wrapped DEK + nonce + ciphertext + key_id
+  S->>D: Upsert encrypted secret/version metadata
+  S->>D: Append audit event (secret.write, no value)
+  S-->>K: 200 metadata response
+        </pre>
+      </section>
+
+      <section class="card section">
+        <h2>Read secret (GET) and decryption</h2>
+        <pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant C as Client
+  participant S as cofferd
+  participant A as AuthZ
+  participant D as Store
+  participant R as Crypto Ring
+
+  C->>S: GET /api/v1/secrets/{path} + Bearer token
+  S->>A: Authorize read on path
+  alt denied
+    A-->>S: denied
+    S->>D: Append audit event (denied)
+    S-->>C: 403
+  else allowed
+    A-->>S: allowed
+    S->>D: Fetch encrypted record (+version if requested)
+    D-->>S: ciphertext, nonce, wrapped DEK, key_id
+    S->>R: Open(key_id, path as AAD, ...)
+    R-->>S: plaintext
+    S->>D: Append audit event (secret.read)
+    S-->>C: 200 secret response
+  end
+        </pre>
+      </section>
+
+      <section class="card section">
+        <h2>Server-side generate (path in body, no bulk)</h2>
+        <pre class="mermaid">
+sequenceDiagram
+  autonumber
+  actor U as User/Automation
+  participant K as keyring
+  participant S as cofferd
+  participant A as AuthZ
+  participant G as CSPRNG/Crypto
+  participant D as Store
+
+  U->>K: keyring passgen --store /tokens/api
+  K->>S: POST /api/v1/secrets/generate {path,...} + Bearer token
+  S->>A: Authorize write on path
+  S->>D: Check path existence/conflict semantics
+  alt conflict / invalid intent
+    S-->>K: 409 (explicit reason)
+  else allowed
+    S->>G: Generate value server-side
+    S->>G: Seal(path AAD, generated value)
+    S->>D: Store encrypted version + metadata
+    S->>D: Audit secret.generate (and secret.read if revealed)
+    S-->>K: 200 metadata (value omitted by default)
+  end
+        </pre>
+        <p class="small muted">Design note: generation uses request body path so URL route precedence cannot make a path ending in <code>/generate</code> unreachable.</p>
+      </section>
+
+      <section class="card section">
+        <h2>CI/CD and deployment workflow</h2>
+        <pre class="mermaid">
+flowchart TD
+  A[Push / Tag v*] --> B[CI: fmt, vet, test, race, smoke, lint]
+  B --> C[Build multi-arch image with Buildx]
+  C --> D[Push image to Harbor]
+  D --> E[Render manifests for vm & pi]
+  E --> F[Validate manifests]
+  F --> G[Commit rendered manifests to deployment-manifests repo]
+  G --> H[ArgoCD sync]
+  H --> I[cofferd running on clusters]
+
+  A --> J{Tag v*?}
+  J -->|Yes| K[Release job: reproducible tarballs + checksums]
+  K --> L[Publish GitHub release assets + notes]
+  J -->|No| M[No release publication]
+        </pre>
+      </section>
+
+      <section class="card section">
+        <h2>Authorization decision (most-specific prefix)</h2>
+        <pre class="mermaid">
+flowchart TD
+  R[Request: action on path] --> T{Valid token?}
+  T -->|No| D401[401 Unauthorized]
+  T -->|Yes| Admin{Admin role?}
+  Admin -->|Yes| Allow[Allow]
+  Admin -->|No| G[Find matching prefix grants]
+  G --> M{Any match?}
+  M -->|No| Deny[403 Deny - no covering grant]
+  M -->|Yes| S[Select most-specific prefix]
+  S --> P{Required mode present?}
+  P -->|Yes| Allow
+  P -->|No| Deny2[403 Deny - mode not granted]
+  Allow --> AuditA[Audit action]
+  Deny --> AuditD[Audit denied attempt]
+  Deny2 --> AuditD
+        </pre>
+      </section>
+    </div>
+  </main>
+
+  <footer class="footer"><div class="container small">Coffer diagrams • <a href="https://github.com/rahulkj/coffer" target="_blank" rel="noopener">GitHub</a></div></footer>
+  <script type="module">
+    import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+    mermaid.initialize({ startOnLoad: true, theme: 'dark', securityLevel: 'loose' });
+  </script>
+  <script src="../js/main.js"></script>
+</body>
+</html>

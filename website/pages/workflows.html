@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Coffer Workflows</title>
+  <link rel="stylesheet" href="../css/styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-wrap">
+      <a class="brand" href="../index.html"><span class="brand-mark">C</span><span>Coffer</span></a>
+      <nav aria-label="Primary">
+        <ul>
+          <li><a data-page="index.html" href="../index.html">Home</a></li>
+          <li><a data-page="api.html" href="api.html">API Docs</a></li>
+          <li><a data-page="architecture.html" href="architecture.html">Architecture</a></li>
+          <li><a data-page="diagrams.html" href="diagrams.html">Diagrams</a></li>
+          <li><a data-page="workflows.html" href="workflows.html">Workflows</a></li>
+          <li><a data-page="comparison.html" href="comparison.html">Comparison</a></li>
+          <li><a data-page="releases.html" href="releases.html">Release Notes</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page">
+    <div class="container">
+      <div class="page-header">
+        <div class="kicker">How to use and operate Coffer</div>
+        <h1>Workflows</h1>
+        <p class="lead">Common end-user, automation, administrator, and CI/CD workflows for <code>keyring</code> and <code>cofferd</code>.</p>
+      </div>
+
+      <section class="card section">
+        <h2>1. Local setup and bootstrap</h2>
+        <ol class="list-tight">
+          <li>Build binaries: <code>make build</code> (or run via project targets).</li>
+          <li>Generate/set master key: <code>export COFFER_MASTER_KEY="$(./bin/keyring keygen)"</code>.</li>
+          <li>Start server: <code>./bin/cofferd</code> (SQLite default for local dev; configure Postgres via env for shared deployments).</li>
+          <li>Retrieve bootstrap admin password from server logs if <code>COFFER_ADMIN_PASSWORD</code> was not pre-set (printed once on first-user bootstrap).</li>
+          <li>Login CLI: <code>export COFFER_SERVER=http://127.0.0.1:8080</code> then <code>./bin/keyring login --user admin</code>.</li>
+        </ol>
+<pre><code>./bin/cofferd -version
+./bin/keyring --version
+./bin/keyring status
+./bin/keyring whoami</code></pre>
+      </section>
+
+      <section class="card section">
+        <h2>2. Secret lifecycle (CLI)</h2>
+        <div class="grid grid-2">
+          <div>
+            <h3>Create / update / read / delete</h3>
+<pre><code># Create/update (value from stdin; no echo)
+printf 's3cr3t' | keyring set /services/api/db/password
+
+# Set with type/note/file/force (examples)
+keyring set /services/api/db/password --type password --note "primary"
+keyring set /services/api/db/password --file ./secret.txt --force
+
+# Read
+keyring get /services/api/db/password
+keyring get /services/api/db/password --raw
+keyring get /services/api/db/password --field password
+keyring get /services/api/db/password --versions 5
+
+# List / find
+keyring ls / --long
+keyring ls /services --recursive
+keyring find --type password
+
+# Delete
+keyring rm /services/api/db/password
+keyring rm /services/api/db/password --if-exists</code></pre>
+          </div>
+          <div>
+            <h3>Generate and rotate</h3>
+<pre><code># Generate locally (no server/session required)
+keyring passgen --length 32
+keyring passgen --alphabet hex --length 64
+
+# Server-side mint into store (default for --store; value not disclosed)
+keyring passgen --store /tokens/api
+keyring get /tokens/api --raw   # read later if needed
+
+# Store generated bundle with username
+keyring passgen --store /prod/db --username app --length 40
+
+# Rotate existing secret
+keyring rotate /tokens/api --show
+keyring rotate /tokens/api --length 64
+
+# Certificate workflows (store/re-issue as supported)
+keyring certgen --cn example.internal --store /prod/tls/app
+keyring rotate /prod/tls/app</code></pre>
+            <div class="callout warn"><strong>Notes:</strong> server-side generation/rotation has explicit conflict and existence semantics (no silent create/overwrite by typo). Some bundle/cert rotations require client-side/local handling per type.</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card section">
+        <h2>3. Export and import (no bulk endpoint)</h2>
+        <p>Transfers are implemented as multiple ordinary requests, each authorized and audited on its own path. This preserves least privilege and audit fidelity.</p>
+<pre><code># Export secrets readable by the current identity
+keyring export --out backup.json
+
+# Import secrets from document
+keyring import --in backup.json
+
+# Use --json and scripting flags as needed for automation</code></pre>
+        <ul class="list-tight">
+          <li>Expect per-item behavior/validation; large transfers involve many round trips by design.</li>
+          <li>Review grant scope before export/import in shared environments.</li>
+        </ul>
+      </section>
+
+      <section class="card section">
+        <h2>4. Administration workflow (users, grants, audit)</h2>
+        <div class="grid grid-2">
+          <div>
+            <h3>User and grant management</h3>
+<pre><code># Users
+keyring users list
+keyring users create alice --role user
+keyring users show alice
+keyring users update alice --disable
+keyring users delete alice
+
+# Grants (prefix:modes)
+keyring users grant alice --grant /team_a:read,write
+keyring users grant alice --grant /services/api:read
+keyring users grant bob   --grant /:read</code></pre>
+            <p class="small muted">Most-specific prefix decides access for overlapping grants. Admins bypass grants.</p>
+          </div>
+          <div>
+            <h3>Audit review</h3>
+<pre><code># Recent audit events
+keyring audit
+
+# Filters/examples
+keyring audit --actor alice
+keyring audit --denied
+keyring audit -f            # follow/tail mode (if supported by CLI version)</code></pre>
+            <ul class="list-tight">
+              <li>Audit is useful for access review, denied-request debugging, and verifying disclosure-related actions.</li>
+              <li>Secret values and tokens are not recorded in audit entries.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <section class="card section">
+        <h2>5. API automation workflow</h2>
+        <ol class="list-tight">
+          <li>Authenticate via <code>POST /api/v1/auth/login</code> and store bearer token securely in runtime context.</li>
+          <li>Use token in <code>Authorization: Bearer &lt;token&gt;</code> for secret/user/audit operations.</li>
+          <li>Handle standard error envelope and status codes (<code>400/401/403/404/409/429/5xx</code>).</li>
+          <li>Correlate requests/logs with <code>X-Request-ID</code>.</li>
+          <li>Logout/revoke token when session ends (<code>POST /api/v1/auth/logout</code>).</li>
+        </ol>
+        <p>See <a href="api.html">API documentation</a> for endpoint details and examples.</p>
+      </section>
+
+      <section class="card section">
+        <h2>6. CI/CD and deployment workflow</h2>
+        <div class="grid grid-2">
+          <div>
+            <h3>Pipeline stages (high level)</h3>
+            <ul class="list-tight">
+              <li><strong>Quality gates:</strong> formatting, <code>go vet</code>, tests, race tests, smoke tests, shell lint.</li>
+              <li><strong>Build:</strong> binaries and multi-arch container image (Buildx/QEMU as configured).</li>
+              <li><strong>Image publish:</strong> push to registry (Harbor) with SHA/latest tags per workflow policy.</li>
+              <li><strong>Deploy prep:</strong> render manifests for target platforms, validate, commit to deployment-manifests repo for GitOps sync.</li>
+              <li><strong>Release (tags <code>v*</code>):</strong> reproducible archives/checksums and GitHub release publication.</li>
+            </ul>
+          </div>
+          <div>
+            <h3>Operational checks</h3>
+<pre><code># Local verification examples
+make check
+make smoke
+
+# Manifest render/validate (example pattern)
+SITE_NAME=coffer IMAGE=... PLATFORM=vm DOMAIN_NAME=... \
+DB_DRIVER=pg DATABASE_URL=... COFFER_MASTER_KEY=... \
+  envsubst &lt; k8s/deployment.yaml | go run ./ci validate-manifest -</code></pre>
+            <ul class="list-tight">
+              <li>Keep probes distinct: <code>/healthz</code> (process) vs <code>/readyz</code> (DB dependency).</li>
+              <li>Treat registry/auth/platform constraints as part of pipeline correctness (see deploy/CI references in repo).</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <section class="card section">
+        <h2>7. Key rotation workflow (operational)</h2>
+        <ol class="list-tight">
+          <li>Generate a new master key (<code>keyring keygen</code>) and assign a new active key ID.</li>
+          <li>Configure server with new active key and move previous key into old/decrypt-only key set.</li>
+          <li>Restart/roll out so new writes use active key while old records remain readable.</li>
+          <li>Run rewrap process/tooling as provided to migrate wrapped DEKs to active key.</li>
+          <li>Remove old key from configuration only after rewrap completion and verification.</li>
+        </ol>
+        <p class="small muted">Exact env/config names and operational steps must follow deployment setup (<code>COFFER_MASTER_KEY</code>, <code>COFFER_ACTIVE_KEY_ID</code>, <code>COFFER_OLD_KEYS</code> and release-specific tooling).</p>
+      </section>
+    </div>
+  </main>
+
+  <footer class="footer"><div class="container small">Coffer workflows • <a href="https://github.com/rahulkj/coffer" target="_blank" rel="noopener">GitHub</a></div></footer>
+  <script src="../js/main.js"></script>
+</body>
+</html>

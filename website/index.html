@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Coffer — Encrypted Secrets Store</title>
+  <meta name="description" content="Coffer is an encrypted secrets store with cofferd server and keyring CLI: path-based secrets, envelope encryption, grants, audit, and simple operations." />
+  <link rel="stylesheet" href="css/styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-wrap">
+      <a class="brand" href="index.html"><span class="brand-mark">C</span><span>Coffer</span></a>
+      <nav aria-label="Primary">
+        <ul>
+          <li><a data-page="index.html" href="index.html">Home</a></li>
+          <li><a data-page="api.html" href="pages/api.html">API Docs</a></li>
+          <li><a data-page="architecture.html" href="pages/architecture.html">Architecture</a></li>
+          <li><a data-page="diagrams.html" href="pages/diagrams.html">Diagrams</a></li>
+          <li><a data-page="workflows.html" href="pages/workflows.html">Workflows</a></li>
+          <li><a data-page="comparison.html" href="pages/comparison.html">Comparison</a></li>
+          <li><a data-page="releases.html" href="pages/releases.html">Release Notes</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container hero-grid">
+        <div class="card">
+          <div class="kicker">Encrypted secrets store</div>
+          <h1>A small, strongly made box for holding valuables.</h1>
+          <p class="lead"><strong>Coffer</strong> is a Go-based secrets store: <code>cofferd</code> keeps every secret encrypted at rest in a database, and <code>keyring</code> lets users and automation authenticate, read, write, generate, rotate, and audit secrets by hierarchical path.</p>
+          <div class="badges">
+            <span class="badge">Envelope encryption (AES-256-GCM)</span>
+            <span class="badge">Path-based grants &amp; audit</span>
+            <span class="badge">Postgres or SQLite</span>
+            <span class="badge">HTTP API + CLI</span>
+          </div>
+          <div class="actions">
+            <a class="btn primary" href="https://github.com/rahulkj/coffer" target="_blank" rel="noopener">View on GitHub</a>
+            <a class="btn" href="pages/api.html">Read API Docs</a>
+            <a class="btn" href="pages/architecture.html">Architecture &amp; ADRs</a>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Quick start</h2>
+          <p>Run locally with SQLite in seconds:</p>
+<pre><code>make build
+export COFFER_MASTER_KEY="$(./bin/keyring keygen)"
+./bin/cofferd &amp;
+
+export COFFER_SERVER=http://127.0.0.1:8080
+./bin/keyring login --user admin
+printf 'a-long-secret-value' | ./bin/keyring set services/api/db/password
+./bin/keyring get services/api/db/password --raw</code></pre>
+          <p class="small muted">Bootstrap admin password is generated once and printed to server logs when not preconfigured.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container grid grid-3">
+        <div class="card">
+          <h3>What Coffer does</h3>
+          <ul class="list-tight">
+            <li>Stores secrets at strict hierarchical paths (e.g. <code>/services/api/db/password</code>)</li>
+            <li>Encrypts values at rest with envelope encryption and path-bound AAD</li>
+            <li>Authenticates users, mints bearer tokens, and enforces prefix grants</li>
+            <li>Supports typed credentials, version history, generate/rotate flows, and audit logging</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>Deliberate scope</h3>
+          <p>Vault-like in shape, smaller in scope: no leases, no transit engine, no dynamic database credentials.</p>
+          <ul class="list-tight">
+            <li><strong>No bulk secret endpoint:</strong> export/import are N ordinary authorized, audited requests</li>
+            <li><strong>Strict path rules:</strong> reject, don’t normalize ambiguous paths</li>
+            <li><strong>Operational clarity:</strong> explicit conflicts, explainable denials, auditable actions</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>Project links</h3>
+          <ul class="list-tight">
+            <li><a href="https://github.com/rahulkj/coffer" target="_blank" rel="noopener">GitHub repository</a></li>
+            <li><a href="https://github.com/rahulkj/coffer/releases" target="_blank" rel="noopener">GitHub releases</a></li>
+            <li><a href="https://github.com/rahulkj/coffer/blob/main/README.md" target="_blank" rel="noopener">README (source)</a></li>
+            <li><a href="https://github.com/rahulkj/coffer/blob/main/API.md" target="_blank" rel="noopener">API.md (source)</a></li>
+            <li><a href="https://github.com/rahulkj/coffer/tree/main/docs/adr" target="_blank" rel="noopener">ADRs in repository</a></li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container grid grid-2">
+        <div class="card">
+          <h2>Core concepts</h2>
+          <h3>Paths</h3>
+          <p>Paths must start with <code>/</code>, contain no trailing slash, no <code>//</code>, no <code>.</code>/<code>..</code> segments, and use only letters, digits, <code>.</code>, and <code>_</code> per segment. Invalid paths are rejected so the authorized string and stored string are identical.</p>
+          <h3>Grants &amp; roles</h3>
+          <p>Admins have full access. Non-admin users access secrets by prefix grants (<code>read</code>/<code>write</code>), with the most specific matching prefix deciding. Users typically also get a personal namespace under <code>/users/&lt;name&gt;</code>.</p>
+          <h3>Auditability</h3>
+          <p>Reads/writes/generation/rotation and denied attempts are auditable. Audit records never contain secret values or bearer tokens.</p>
+        </div>
+        <div class="card">
+          <h2>Why teams use it</h2>
+          <ul class="list-tight">
+            <li><strong>Simple mental model:</strong> path in, secret out, policy by prefix.</li>
+            <li><strong>Strong defaults:</strong> encryption at rest, strict validation, explicit authz, no bulk exfil endpoint.</li>
+            <li><strong>Flexible runtime:</strong> SQLite for local/dev and smoke tests, Postgres for shared deployments.</li>
+            <li><strong>Automation-friendly:</strong> JSON API, CLI scripting flags, reproducible release artifacts, CI-validated manifests.</li>
+          </ul>
+          <div class="callout" style="margin-top:14px;">
+            Explore the <a href="pages/comparison.html">comparison matrix</a> to see how Coffer’s focused scope differs from larger secret-management platforms.
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container">
+        <div class="card">
+          <h2>Documentation map</h2>
+          <div class="grid grid-3">
+            <div>
+              <h3>Build &amp; use</h3>
+              <ul class="list-tight">
+                <li><a href="pages/api.html">API documentation</a> — endpoints, auth, request/response examples, error model</li>
+                <li><a href="pages/workflows.html">Workflows</a> — login, CRUD, generate/rotate, export/import, admin/audit</li>
+                <li><a href="pages/releases.html">Release notes</a> — versions, highlights, install guidance</li>
+              </ul>
+            </div>
+            <div>
+              <h3>Design &amp; decisions</h3>
+              <ul class="list-tight">
+                <li><a href="pages/architecture.html">Architecture documents</a> — components, data plane, security model, ADR summaries</li>
+                <li><a href="pages/diagrams.html">Sequence &amp; system diagrams</a> — login, read/write, generate, deploy flows</li>
+              </ul>
+            </div>
+            <div>
+              <h3>Evaluate</h3>
+              <ul class="list-tight">
+                <li><a href="pages/comparison.html">Comparison matrix</a> — Coffer vs common alternatives</li>
+                <li><a href="https://github.com/rahulkj/coffer/actions" target="_blank" rel="noopener">CI pipeline status</a></li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container">
+      <p><strong>Coffer</strong> — encrypted secrets store (<code>cofferd</code> + <code>keyring</code>). Source: <a href="https://github.com/rahulkj/coffer" target="_blank" rel="noopener">github.com/rahulkj/coffer</a>.</p>
+      <p class="small">This website is a static documentation site included in the repository under <code>website/</code>. Content summarizes repository docs and implementation as of this snapshot; refer to source files for authoritative details.</p>
+    </div>
+  </footer>
+  <script src="js/main.js"></script>
+</body>
+</html>

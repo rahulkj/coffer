@@ -21,6 +21,12 @@ README.md
 ci/README.md
 ci/run-actions-locally.sh
 
+# Static website docs include illustrative API examples (fake credentials/tokens)
+# and release/install snippets derived from repository documentation.
+website/pages/api.html
+website/pages/releases.html
+website/README.md
+
 # Test and smoke fixtures use fixed fake passwords/tokens, generated or static
 # test key material, and example addresses. These are intentional non-production
 # values required by tests/smoke checks.

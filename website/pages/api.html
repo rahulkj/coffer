@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Coffer API Documentation</title>
+  <meta name="description" content="Easy-to-follow HTTP API documentation for Coffer (cofferd)." />
+  <link rel="stylesheet" href="../css/styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-wrap">
+      <a class="brand" href="../index.html"><span class="brand-mark">C</span><span>Coffer</span></a>
+      <nav aria-label="Primary">
+        <ul>
+          <li><a data-page="index.html" href="../index.html">Home</a></li>
+          <li><a data-page="api.html" href="api.html">API Docs</a></li>
+          <li><a data-page="architecture.html" href="architecture.html">Architecture</a></li>
+          <li><a data-page="diagrams.html" href="diagrams.html">Diagrams</a></li>
+          <li><a data-page="workflows.html" href="workflows.html">Workflows</a></li>
+          <li><a data-page="comparison.html" href="comparison.html">Comparison</a></li>
+          <li><a data-page="releases.html" href="releases.html">Release Notes</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page">
+    <div class="container">
+      <div class="page-header">
+        <div class="kicker">HTTP API (v1)</div>
+        <h1>API Documentation</h1>
+        <p class="lead">Easy-to-follow reference for <code>cofferd</code>. Base URL is your server address (e.g. <code>https://coffer.example.com</code>). All requests/responses are JSON unless noted.</p>
+        <p class="small">Source of truth: <a href="https://github.com/rahulkj/coffer/blob/main/API.md" target="_blank" rel="noopener">API.md in repository</a>. This page summarizes and organizes the key endpoints and usage patterns.</p>
+      </div>
+
+      <div class="layout-doc">
+        <aside class="card toc">
+          <h3>On this page</h3>
+          <ul>
+            <li><a href="#conventions">Conventions</a></li>
+            <li><a href="#auth">Authentication</a></li>
+            <li><a href="#secrets">Secrets</a></li>
+            <li><a href="#generate">Generate &amp; rotate</a></li>
+            <li><a href="#users">Users &amp; grants</a></li>
+            <li><a href="#audit">Audit</a></li>
+            <li><a href="#ops">Health &amp; metrics</a></li>
+            <li><a href="#errors">Errors &amp; status codes</a></li>
+            <li><a href="#examples">cURL examples</a></li>
+          </ul>
+        </aside>
+
+        <div>
+          <section id="conventions" class="card section">
+            <h2>Conventions</h2>
+            <div class="kv">
+              <div>Base URL</div><div>Configured by operator (<code>COFFER_LISTEN</code>, default <code>:8080</code>)</div>
+              <div>Content type</div><div><code>Content-Type: application/json</code> for request bodies; responses are JSON</div>
+              <div>Auth</div><div><code>Authorization: Bearer &lt;token&gt;</code> for protected endpoints (token from login; TTL <code>COFFER_TOKEN_TTL</code>, default 12h)</div>
+              <div>Request ID</div><div>Every response includes <code>X-Request-ID</code>; caller may supply a safe value (1–64 chars of <code>[A-Za-z0-9._-]</code>)</div>
+              <div>Timestamps</div><div>RFC 3339 UTC (e.g. <code>2026-10-04T18:50:00Z</code>)</div>
+              <div>CORS</div><div>Not implemented (server-to-server / CLI usage)</div>
+              <div>Bulk operations</div><div><strong>None.</strong> Export/import are N ordinary authorized, audited requests</div>
+            </div>
+            <div class="callout warn"><strong>Security note:</strong> Error messages never include secret values, tokens, or stack traces.</div>
+          </section>
+
+          <section id="auth" class="card section">
+            <h2>Authentication</h2>
+
+            <div class="endpoint">
+              <h3><span class="method post">POST</span><code>/api/v1/auth/login</code></h3>
+              <p>Exchange username/password for a bearer token.</p>
+<pre><code>// Request
+{
+  "username": "admin",
+  "password": "correct-horse-battery-staple"
+}
+
+// 200 OK
+{
+  "token": "base64url-opaque-token",
+  "expires_at": "2026-10-05T06:50:00Z",
+  "user": {
+    "id": "...",
+    "username": "admin",
+    "role": "admin",
+    "grants": [],
+    "home": "/users/admin"
+  }
+}</code></pre>
+              <ul class="list-tight">
+                <li>Unknown user / wrong password / missing fields: <code>401</code> with identical message (<code>invalid username or password</code>) to avoid username enumeration.</li>
+                <li>Disabled account: <code>403 account is disabled</code> (after password verification).</li>
+                <li>Rate limited per address: <code>429</code> with <code>Retry-After</code> (<code>COFFER_LOGIN_RATE</code>, default 10/min).</li>
+              </ul>
+            </div>
+
+            <div class="endpoint">
+              <h3><span class="method post">POST</span><code>/api/v1/auth/logout</code></h3>
+              <p>Revokes presented token (idempotent). Returns <code>{"ok":true}</code> on success.</p>
+            </div>
+
+            <div class="endpoint">
+              <h3><span class="method get">GET</span><code>/api/v1/auth/me</code></h3>
+              <p>Returns caller identity, role, effective grants, and home namespace (if enabled).</p>
+<pre><code>{
+  "id": "...",
+  "username": "alice",
+  "role": "user",
+  "grants": [
+    { "user_id": "...", "prefix": "/users/alice", "can_read": true, "can_write": true, "created_at": "..." }
+  ],
+  "home": "/users/alice"
+}</code></pre>
+            </div>
+          </section>
+
+          <section id="secrets" class="card section">
+            <h2>Secrets</h2>
+            <p>Secrets are addressed by validated hierarchical paths. A secret stores a value (and optional structured fields by type), type label, note, and version metadata. Values are never returned by list endpoints.</p>
+
+            <div class="endpoint">
+              <h3><span class="method get">GET</span><code>/api/v1/secrets</code></h3>
+              <p>List metadata of secrets the caller may read.</p>
+              <div class="table-wrap"><table>
+                <thead><tr><th>Query param</th><th>Default</th><th>Meaning</th></tr></thead>
+                <tbody>
+                  <tr><td><code>prefix</code></td><td><code>/</code></td><td>Path prefix to list under</td></tr>
+                  <tr><td><code>recursive</code></td><td><code>true</code></td><td><code>false</code> lists immediate level only</td></tr>
+                  <tr><td><code>type</code></td><td>(none)</td><td>Filter by credential type (unknown type → <code>400</code>)</td></tr>
+                </tbody>
+              </table></div>
+<pre><code>{
+  "prefix": "/",
+  "recursive": true,
+  "secrets": [
+    {
+      "path": "/services/api/db/password",
+      "type": "password",
+      "version": 1,
+      "note": "primary",
+      "created_at": "...",
+      "updated_at": "...",
+      "updated_by": "admin"
+    }
+  ],
+  "count": 1
+}</code></pre>
+              <p class="small">Non-admins without explicit grants still see their personal namespace; other unauthorized prefixes return an empty list (<code>200</code>), not an error.</p>
+            </div>
+
+            <div class="endpoint">
+              <h3><span class="method get">GET</span><code>/api/v1/secrets/{path}</code></h3>
+              <p>Read and decrypt one secret. The path wildcard captures slashes.</p>
+<pre><code>// 200 OK
+{
+  "path": "/services/api/db/password",
+  "type": "password",
+  "value": "s3cr3t-value",
+  "version": 1,
+  "note": "primary",
+  "key_id": "k1",
+  "created_at": "...",
+  "updated_at": "...",
+  "updated_by": "admin"
+}</code></pre>
+              <h4>Version history</h4>
+              <p><code>GET /api/v1/secrets/{path}?versions=N</code> returns up to <code>N</code> recent versions (newest first, capped at 100). Invalid <code>N</code> → <code>400</code>; missing path → <code>404</code>.</p>
+            </div>
+
+            <div class="endpoint">
+              <h3><span class="method put">PUT</span><code>/api/v1/secrets/{path}</code></h3>
+              <p>Create or update a secret (max body 64 KiB). Returns metadata (no value).</p>
+<pre><code>// Request
+{
+  "value": "s3cr3t-value",
+  "type": "password",   // optional; inferred when absent
+  "note": "primary"     // optional; omitted note is cleared on PUT
+}
+
+// 200 OK (metaResponse)
+{
+  "path": "/services/api/db/password",
+  "type": "password",
+  "version": 1,
+  "note": "primary",
+  "key_id": "k1",
+  "created_at": "...",
+  "updated_at": "...",
+  "updated_by": "admin"
+}</code></pre>
+              <ul class="list-tight">
+                <li><code>value</code> is required; typed credentials are validated before encryption.</li>
+                <li>Unknown fields are rejected (<code>400</code>).</li>
+              </ul>
+            </div>
+
+            <div class="endpoint">
+              <h3><span class="method del">DELETE</span><code>/api/v1/secrets/{path}</code></h3>
+              <p>Deletes a secret at the given path (subject to write authorization and audit). Missing paths return not-found semantics per API behavior.</p>
+            </div>
+          </section>
+
+          <section id="generate" class="card section">
+            <h2>Generate &amp; rotate semantics</h2>
+            <div class="endpoint">
+              <h3><span class="method post">POST</span><code>/api/v1/secrets/generate</code></h3>
+              <p>Server-side value generation. <strong>Path is provided in the request body</strong> (not in the URL) to avoid route conflicts and keep every path reachable by all verbs.</p>
+              <ul class="list-tight">
+                <li>Designed so generated values need not be sent by the caller and are not returned unless explicitly revealed.</li>
+                <li>Reveal behavior (when used) is auditable separately from generation.</li>
+                <li>Existing value conflicts and overwrite/missing-path conditions are handled explicitly (no silent rotation/creation by typo), with audit distinctions (e.g. generate vs rotate) where applicable.</li>
+                <li>Password/token-focused server-side generation; certificate private keys are not minted server-side in the same trust boundary as the master key.</li>
+              </ul>
+              <div class="callout">Use <code>keyring passgen --store &lt;path&gt;</code> for the safest default flow (server mints, value not disclosed unless requested).</div>
+            </div>
+          </section>
+
+          <section id="users" class="card section">
+            <h2>Users &amp; grants (admin)</h2>
+            <p>Administrative endpoints manage users and prefix grants. Grants are expressed as <code>&lt;prefix&gt;:&lt;modes&gt;</code> where modes include <code>read</code>, <code>write</code>, or both. Authorization is resolved by the most specific matching prefix.</p>
+            <ul class="list-tight">
+              <li>Typical operations: list/create/get/update/delete users, grant/revoke prefixes.</li>
+              <li>Admins bypass grants; scriptable workloads should use narrowly granted non-admin users where possible.</li>
+              <li>Denials can identify the deciding grant/policy context to aid remediation.</li>
+            </ul>
+            <p class="small muted">See <code>keyring users --help</code> and server admin handlers for exact request/response shapes in this version.</p>
+          </section>
+
+          <section id="audit" class="card section">
+            <h2>Audit</h2>
+            <p>Audit records capture who did what to which path and when, including denied attempts and distinctions such as generate/rotate where applicable. Secret values and tokens are never stored in audit logs.</p>
+            <ul class="list-tight">
+              <li>Common filters: actor, path/prefix-related context, denied-only, limits/follow patterns via CLI.</li>
+              <li>Use audit to answer: access history, mutation history, and whether a generated value was disclosed.</li>
+            </ul>
+          </section>
+
+          <section id="ops" class="card section">
+            <h2>Health &amp; metrics</h2>
+            <div class="endpoint">
+              <h3><span class="method get">GET</span><code>/healthz</code></h3>
+              <p>Liveness probe: process health, no database dependency.</p>
+            </div>
+            <div class="endpoint">
+              <h3><span class="method get">GET</span><code>/readyz</code></h3>
+              <p>Readiness probe: checks database reachability; returns not-ready when dependencies are unavailable.</p>
+            </div>
+            <div class="endpoint">
+              <h3><span class="method get">GET</span><code>/metrics</code></h3>
+              <p>Prometheus metrics endpoint. Access requires an admin session or configured <code>COFFER_METRICS_TOKEN</code> (server policy-dependent).</p>
+            </div>
+            <div class="endpoint">
+              <h3><span class="method get">GET</span><code>/docs</code></h3>
+              <p>Embedded API documentation endpoint served by <code>cofferd</code> (when enabled in build/runtime).</p>
+            </div>
+          </section>
+
+          <section id="errors" class="card section">
+            <h2>Errors &amp; status codes</h2>
+            <p>All errors share a single shape:</p>
+<pre><code>{ "error": { "code": "Forbidden", "message": "..." } }</code></pre>
+            <div class="table-wrap"><table>
+              <thead><tr><th>Status</th><th>Typical meaning</th><th>Notes</th></tr></thead>
+              <tbody>
+                <tr><td><code>400</code></td><td>Bad request / validation failure</td><td>Invalid path, unknown body field, invalid type/query parameter, schema validation failure</td></tr>
+                <tr><td><code>401</code></td><td>Unauthenticated / invalid credentials</td><td>Login failures use uniform message; protected routes require valid bearer token</td></tr>
+                <tr><td><code>403</code></td><td>Forbidden / disabled account</td><td>Authorization denial or disabled user (context-specific)</td></tr>
+                <tr><td><code>404</code></td><td>Not found</td><td>Secret path does not exist (where applicable)</td></tr>
+                <tr><td><code>409</code></td><td>Conflict</td><td>Generate/overwrite/existence conflicts per endpoint semantics</td></tr>
+                <tr><td><code>429</code></td><td>Rate limited</td><td>Login throttling; includes <code>Retry-After</code></td></tr>
+                <tr><td><code>5xx</code></td><td>Server/dependency error</td><td>Unexpected failures or unavailable dependencies</td></tr>
+              </tbody>
+            </table></div>
+          </section>
+
+          <section id="examples" class="card section">
+            <h2>cURL examples</h2>
+<pre><code># Login
+TOKEN=$(curl -sS -X POST "$COFFER_SERVER/api/v1/auth/login" \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"&lt;password&gt;"}' | jq -r .token)
+
+# Who am I
+curl -sS "$COFFER_SERVER/api/v1/auth/me" \
+  -H "Authorization: Bearer $TOKEN"
+
+# Write a secret
+curl -sS -X PUT "$COFFER_SERVER/api/v1/secrets/services/api/db/password" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"value":"s3cr3t-value","type":"password","note":"primary"}'
+
+# Read a secret
+curl -sS "$COFFER_SERVER/api/v1/secrets/services/api/db/password" \
+  -H "Authorization: Bearer $TOKEN"
+
+# List metadata under a prefix
+curl -sS "$COFFER_SERVER/api/v1/secrets?prefix=/services&recursive=true" \
+  -H "Authorization: Bearer $TOKEN"
+
+# Read version history
+curl -sS "$COFFER_SERVER/api/v1/secrets/services/api/db/password?versions=5" \
+  -H "Authorization: Bearer $TOKEN"
+
+# Logout
+curl -sS -X POST "$COFFER_SERVER/api/v1/auth/logout" \
+  -H "Authorization: Bearer $TOKEN"</code></pre>
+            <p class="small muted">For generate, user/grant, and audit endpoint payload details, consult <a href="https://github.com/rahulkj/coffer/blob/main/API.md" target="_blank" rel="noopener">API.md</a> and <code>keyring</code> command behavior for your version.</p>
+          </section>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <footer class="footer">
+    <div class="container small">Coffer API docs page • <a href="https://github.com/rahulkj/coffer" target="_blank" rel="noopener">GitHub</a></div>
+  </footer>
+  <script src="../js/main.js"></script>
+</body>
+</html>

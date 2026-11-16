@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Coffer Release Notes</title>
+  <link rel="stylesheet" href="../css/styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-wrap">
+      <a class="brand" href="../index.html"><span class="brand-mark">C</span><span>Coffer</span></a>
+      <nav aria-label="Primary">
+        <ul>
+          <li><a data-page="index.html" href="../index.html">Home</a></li>
+          <li><a data-page="api.html" href="api.html">API Docs</a></li>
+          <li><a data-page="architecture.html" href="architecture.html">Architecture</a></li>
+          <li><a data-page="diagrams.html" href="diagrams.html">Diagrams</a></li>
+          <li><a data-page="workflows.html" href="workflows.html">Workflows</a></li>
+          <li><a data-page="comparison.html" href="comparison.html">Comparison</a></li>
+          <li><a data-page="releases.html" href="releases.html">Release Notes</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page">
+    <div class="container">
+      <div class="page-header">
+        <div class="kicker">Versions &amp; downloads</div>
+        <h1>Release Notes</h1>
+        <p class="lead">Summary of tagged releases and recent notable changes. For authoritative assets/checksums and full notes, use GitHub Releases.</p>
+        <p><a class="btn primary" href="https://github.com/rahulkj/coffer/releases" target="_blank" rel="noopener">Open GitHub Releases</a></p>
+      </div>
+
+      <section class="card section">
+        <h2>Installation notes</h2>
+        <div class="grid grid-2">
+          <div>
+            <h3>Direct download (recommended when repo access/tap constraints apply)</h3>
+            <ol class="list-tight">
+              <li>Download the appropriate archive for your OS/arch from GitHub Releases.</li>
+              <li>Verify checksums against <code>SHA256SUMS</code>.</li>
+              <li>Install binaries (<code>keyring</code>, <code>cofferd</code>) into your PATH.</li>
+            </ol>
+<pre><code># example
+gh release download v1.2.1 -R rahulkj/coffer
+shasum -a 256 -c SHA256SUMS --ignore-missing
+# install extracted binaries as appropriate for your system</code></pre>
+          </div>
+          <div>
+            <h3>Homebrew</h3>
+            <ul class="list-tight">
+              <li><strong>Homebrew 7+:</strong> requires a tap (URL install forms for formulae are not supported the same way as older versions).</li>
+              <li>Use the repository formula via a tap workflow as documented in <code>README.md</code> / formula instructions.</li>
+              <li><strong>Private repository access:</strong> unauthenticated Homebrew fetches will not work; prefer direct release downloads in that case.</li>
+            </ul>
+            <div class="callout warn">Release artifacts are built reproducibly and distributed with checksums; prefer published release tarballs over source-build-at-install paths for hash consistency.</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card section">
+        <h2>Tagged releases (snapshot)</h2>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Version</th><th>Highlights</th><th>Links</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><strong>v1.2.1</strong></td>
+              <td>Performance improvements reducing Postgres request latency and database load (per commit history).</td>
+              <td><a href="https://github.com/rahulkj/coffer/releases/tag/v1.2.1" target="_blank" rel="noopener">Release</a> · <a href="https://github.com/rahulkj/coffer/commit/e7e44f8" target="_blank" rel="noopener">e7e44f8</a></td>
+            </tr>
+            <tr>
+              <td><strong>v1.2.0</strong></td>
+              <td>Private per-user namespace, metrics, and server hardening.</td>
+              <td><a href="https://github.com/rahulkj/coffer/releases/tag/v1.2.0" target="_blank" rel="noopener">Release</a> · <a href="https://github.com/rahulkj/coffer/commit/9832b08" target="_blank" rel="noopener">9832b08</a></td>
+            </tr>
+            <tr>
+              <td><strong>v1.1.0</strong></td>
+              <td>Feature release (see GitHub release notes/assets for full changelog and artifacts).</td>
+              <td><a href="https://github.com/rahulkj/coffer/releases/tag/v1.1.0" target="_blank" rel="noopener">Release</a></td>
+            </tr>
+            <tr>
+              <td><strong>v1.0.0</strong></td>
+              <td>Initial tagged release line (see GitHub release notes/assets for details).</td>
+              <td><a href="https://github.com/rahulkj/coffer/releases/tag/v1.0.0" target="_blank" rel="noopener">Release</a></td>
+            </tr>
+          </tbody>
+        </table></div>
+        <p class="small muted">Highlights above are derived from repository tags/commit subjects available at documentation time; consult each GitHub release page for complete, authoritative notes.</p>
+      </section>
+
+      <section class="card section">
+        <h2>Recent notable changes (post-v1.2.1 snapshot)</h2>
+        <ul class="list-tight">
+          <li><strong>Documentation:</strong> Added architecture decision records (ADRs 0001–0011), ADR index, and ADR maintenance plan (<code>docs/adr/</code>, <code>docs/PLAN.md</code>).</li>
+          <li><strong>Documentation site:</strong> Added static product website under <code>website/</code> with API docs, architecture/ADR summaries, workflows, diagrams, comparison matrix, and release notes.</li>
+        </ul>
+        <p class="small muted">This section reflects repository state at the time this site snapshot was generated and may not correspond to a published tag.</p>
+      </section>
+
+      <section class="card section">
+        <h2>Upgrade and compatibility guidance</h2>
+        <ul class="list-tight">
+          <li>Review release notes for migration/config changes before upgrading <code>cofferd</code> or <code>keyring</code>.</li>
+          <li>For key rotation, ensure old keys remain available for decrypt/rewrap until migration is complete.</li>
+          <li>Validate rendered manifests and run smoke/integration checks in your environment before rollout.</li>
+          <li>Preserve auditability and access-control expectations by verifying grants, namespaces, and probe behavior after upgrades.</li>
+        </ul>
+      </section>
+    </div>
+  </main>
+
+  <footer class="footer"><div class="container small">Coffer release notes • <a href="https://github.com/rahulkj/coffer/releases" target="_blank" rel="noopener">GitHub Releases</a></div></footer>
+  <script src="../js/main.js"></script>
+</body>
+</html>

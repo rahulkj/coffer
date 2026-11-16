@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Coffer Comparison Matrix</title>
+  <link rel="stylesheet" href="../css/styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-wrap">
+      <a class="brand" href="../index.html"><span class="brand-mark">C</span><span>Coffer</span></a>
+      <nav aria-label="Primary">
+        <ul>
+          <li><a data-page="index.html" href="../index.html">Home</a></li>
+          <li><a data-page="api.html" href="api.html">API Docs</a></li>
+          <li><a data-page="architecture.html" href="architecture.html">Architecture</a></li>
+          <li><a data-page="diagrams.html" href="diagrams.html">Diagrams</a></li>
+          <li><a data-page="workflows.html" href="workflows.html">Workflows</a></li>
+          <li><a data-page="comparison.html" href="comparison.html">Comparison</a></li>
+          <li><a data-page="releases.html" href="releases.html">Release Notes</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page">
+    <div class="container">
+      <div class="page-header">
+        <div class="kicker">Evaluation</div>
+        <h1>Comparison Matrix</h1>
+        <p class="lead">How Coffer compares with common approaches to secret management. This is a practical, scope-oriented comparison (not a vendor certification matrix).</p>
+      </div>
+
+      <section class="card section">
+        <h2>At a glance</h2>
+        <div class="table-wrap"><table>
+          <thead>
+            <tr>
+              <th>Capability / concern</th>
+              <th>Coffer</th>
+              <th>HashiCorp Vault (typical)</th>
+              <th>Cloud KMS/Secrets Manager (typical)</th>
+              <th>.env files / CI variables only</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Primary focus</td>
+              <td>Simple encrypted secrets store by path with CLI/API</td>
+              <td>Broad secrets platform (engines, auth methods, dynamic secrets, leases)</td>
+              <td>Managed secret storage/integration within cloud ecosystem</td>
+              <td>Basic config injection, minimal secret lifecycle controls</td>
+            </tr>
+            <tr>
+              <td>Operational complexity</td>
+              <td><span class="pill ok">Low–Medium</span></td>
+              <td><span class="pill mid">Medium–High</span></td>
+              <td><span class="pill ok">Low–Medium</span> (cloud-managed)</td>
+              <td><span class="pill ok">Low</span></td>
+            </tr>
+            <tr>
+              <td>Encryption at rest</td>
+              <td><span class="pill ok">Yes</span> (envelope encryption, path-bound AAD)</td>
+              <td><span class="pill ok">Yes</span></td>
+              <td><span class="pill ok">Yes</span></td>
+              <td><span class="pill no">Usually no</span> (depends on storage/platform)</td>
+            </tr>
+            <tr>
+              <td>Hierarchical path model</td>
+              <td><span class="pill ok">Core model</span></td>
+              <td><span class="pill ok">Yes</span> (KV and other engines)</td>
+              <td><span class="pill mid">Varies</span> (naming conventions/prefixes)</td>
+              <td><span class="pill no">Limited</span></td>
+            </tr>
+            <tr>
+              <td>Fine-grained prefix grants / explicit authz</td>
+              <td><span class="pill ok">Yes</span> (most-specific prefix)</td>
+              <td><span class="pill ok">Yes</span> (policies; richer model)</td>
+              <td><span class="pill mid">Varies</span> (IAM/resource policies)</td>
+              <td><span class="pill no">Weak/none</span></td>
+            </tr>
+            <tr>
+              <td>Audit trail for secret access/mutation</td>
+              <td><span class="pill ok">Built-in audit log</span></td>
+              <td><span class="pill ok">Yes</span> (audit devices)</td>
+              <td><span class="pill mid">Varies</span> (cloud audit integrations)</td>
+              <td><span class="pill no">Limited</span></td>
+            </tr>
+            <tr>
+              <td>Dynamic secrets / leases / transit engine</td>
+              <td><span class="pill no">Out of scope</span></td>
+              <td><span class="pill ok">Yes</span></td>
+              <td><span class="pill mid">Varies</span> (service-specific)</td>
+              <td><span class="pill no">No</span></td>
+            </tr>
+            <tr>
+              <td>Server-side secret generation</td>
+              <td><span class="pill ok">Yes</span> (password/token minting flows)</td>
+              <td><span class="pill ok">Yes</span> (varies by engine)</td>
+              <td><span class="pill mid">Sometimes</span></td>
+              <td><span class="pill no">No</span></td>
+            </tr>
+            <tr>
+              <td>Bulk export/import API endpoint</td>
+              <td><span class="pill ok">Intentionally no</span> (N authorized requests)</td>
+              <td><span class="pill mid">Model-dependent</span></td>
+              <td><span class="pill mid">Service-dependent</span></td>
+              <td><span class="pill mid">Often implicit file copy</span></td>
+            </tr>
+            <tr>
+              <td>Self-hosted / local-first option</td>
+              <td><span class="pill ok">Yes</span> (SQLite local, Postgres deploy)</td>
+              <td><span class="pill ok">Yes</span></td>
+              <td><span class="pill no">No</span> (managed cloud service)</td>
+              <td><span class="pill ok">Yes</span></td>
+            </tr>
+            <tr>
+              <td>Cloud lock-in</td>
+              <td><span class="pill ok">Low</span></td>
+              <td><span class="pill ok">Low</span> (self-hosted)</td>
+              <td><span class="pill mid">Higher</span></td>
+              <td><span class="pill ok">Low</span></td>
+            </tr>
+            <tr>
+              <td>Best fit</td>
+              <td>Teams wanting a focused, auditable, self-hostable secrets store with clear semantics</td>
+              <td>Organizations needing advanced secret workflows/platform capabilities</td>
+              <td>Teams deeply integrated with a cloud provider seeking managed operations</td>
+              <td>Simple/non-sensitive config or very small setups</td>
+            </tr>
+          </tbody>
+        </table></div>
+      </section>
+
+      <section class="card section">
+        <h2>When Coffer is a strong choice</h2>
+        <ul class="list-tight">
+          <li>You need a <strong>straightforward secrets API + CLI</strong> with path-based organization and explicit grants.</li>
+          <li>You want <strong>encryption at rest, auditability, and strict validation</strong> without adopting a large secrets platform.</li>
+          <li>You prefer <strong>self-hosting</strong> with simple local dev (SQLite) and production deployment options (Postgres/K8s).</li>
+          <li>You value <strong>predictable semantics</strong> (no bulk endpoint, explicit generate/rotate behavior, auditable operations).</li>
+        </ul>
+      </section>
+
+      <section class="card section">
+        <h2>When to consider alternatives</h2>
+        <ul class="list-tight">
+          <li>You require <strong>dynamic credentials, leases, transit encryption APIs, or many auth backends</strong> out of the box.</li>
+          <li>You need a <strong>fully managed cloud-native</strong> service with provider-integrated IAM/workflows and minimal self-operation.</li>
+          <li>Your organization already standardized on a broader platform and depends on its ecosystem/features.</li>
+        </ul>
+        <div class="callout">Coffer’s design intentionally optimizes for a narrower, secure, and explainable core rather than feature breadth.</div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="footer"><div class="container small">Coffer comparison matrix • <a href="https://github.com/rahulkj/coffer" target="_blank" rel="noopener">GitHub</a></div></footer>
+  <script src="../js/main.js"></script>
+</body>
+</html>

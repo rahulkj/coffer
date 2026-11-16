@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Coffer Architecture &amp; ADRs</title>
+  <link rel="stylesheet" href="../css/styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-wrap">
+      <a class="brand" href="../index.html"><span class="brand-mark">C</span><span>Coffer</span></a>
+      <nav aria-label="Primary">
+        <ul>
+          <li><a data-page="index.html" href="../index.html">Home</a></li>
+          <li><a data-page="api.html" href="api.html">API Docs</a></li>
+          <li><a data-page="architecture.html" href="architecture.html">Architecture</a></li>
+          <li><a data-page="diagrams.html" href="diagrams.html">Diagrams</a></li>
+          <li><a data-page="workflows.html" href="workflows.html">Workflows</a></li>
+          <li><a data-page="comparison.html" href="comparison.html">Comparison</a></li>
+          <li><a data-page="releases.html" href="releases.html">Release Notes</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page">
+    <div class="container">
+      <div class="page-header">
+        <div class="kicker">Design &amp; decisions</div>
+        <h1>Architecture Documents</h1>
+        <p class="lead">System structure, security model, data plane, and Architecture Decision Records (ADRs) for Coffer.</p>
+        <p class="small">Repository sources: <a href="https://github.com/rahulkj/coffer/tree/main/docs/adr" target="_blank" rel="noopener">docs/adr</a>, <a href="https://github.com/rahulkj/coffer/blob/main/README.md" target="_blank" rel="noopener">README.md</a>, <a href="https://github.com/rahulkj/coffer/blob/main/docs/PLAN.md" target="_blank" rel="noopener">docs/PLAN.md</a>.</p>
+      </div>
+
+      <section class="card section">
+        <h2>System overview</h2>
+        <div class="grid grid-2">
+          <div>
+            <h3>Components</h3>
+            <ul class="list-tight">
+              <li><strong><code>cofferd</code></strong> — Go HTTP server: auth, authorization, secret handlers, generate/rotate, audit, bootstrap, health/metrics/docs.</li>
+              <li><strong><code>keyring</code></strong> — Go CLI: login/session management, secret CRUD, find/list/export/import, passgen/certgen/rotate, user/admin and audit commands.</li>
+              <li><strong>Database</strong> — Postgres or SQLite via a single store layer; stores users, grants, tokens, encrypted secret records/versions, and audit events.</li>
+              <li><strong>Crypto ring</strong> — master-key-backed envelope encryption/decryption and rewrap operations.</li>
+            </ul>
+          </div>
+          <div>
+            <h3>Code organization</h3>
+<pre><code>cmd/cofferd/      server entrypoint/config/bootstrap wiring
+cmd/keyring/      CLI entrypoint
+internal/server/  HTTP routes, handlers, authz, bootstrap, hardening
+internal/store/   one SQL layer for Postgres + SQLite
+internal/crypto/  envelope encryption (only plaintext boundary)
+internal/auth/    password hashing, token minting/verification
+internal/paths/   strict path validation and prefix matching
+internal/cli/     CLI commands, client, rendering, config
+internal/credtype typed credential validation/handling
+internal/rng/     CSPRNG helpers for generated credentials
+ci/, k8s/, Formula/ delivery and packaging assets</code></pre>
+          </div>
+        </div>
+      </section>
+
+      <section class="card section">
+        <h2>Security and data-plane architecture</h2>
+        <div class="grid grid-2">
+          <div>
+            <h3>Envelope encryption</h3>
+            <ul class="list-tight">
+              <li>Master key wraps a per-secret DEK; DEK encrypts payload (AES-256-GCM).</li>
+              <li>Path is bound as AAD so ciphertext cannot be validly moved to another path.</li>
+              <li>Key rotation supports active + old keys; rewrap updates wrappers without re-encrypting payloads.</li>
+              <li>Store persists ciphertext/metadata only; plaintext exists only in controlled request/crypto boundaries.</li>
+            </ul>
+            <h3>Authentication &amp; hardening</h3>
+            <ul class="list-tight">
+              <li>Argon2id password verification; bearer tokens with TTL and revocation (hashed at rest).</li>
+              <li>Uniform login failure messaging, per-address login rate limiting, trusted-proxy-aware client attribution.</li>
+              <li>One-time bootstrap admin creation when DB has no users (prevents stale bootstrap reset).</li>
+              <li>Separate <code>/healthz</code> (liveness) and <code>/readyz</code> (DB-aware readiness).</li>
+            </ul>
+          </div>
+          <div>
+            <h3>Authorization model</h3>
+            <ul class="list-tight">
+              <li>Grants are prefix-scoped capabilities (<code>read</code>/<code>write</code>).</li>
+              <li>Most-specific matching prefix determines the decision; no implicit global read for non-admins.</li>
+              <li>Admins bypass grants; non-admin users may receive implicit personal namespace (<code>/users/&lt;name&gt;</code>).</li>
+              <li>Denied and allowed actions are auditable with actionable context.</li>
+            </ul>
+            <h3>API &amp; operational invariants</h3>
+            <ul class="list-tight">
+              <li>No bulk secret endpoint: export/import are N ordinary authorized, audited operations.</li>
+              <li>Generate path sent in request body to avoid route precedence/path reachability issues.</li>
+              <li>Strict path validation (reject, not normalize) with narrow segment alphabet.</li>
+              <li>Audit records exclude secret values and bearer tokens.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <section class="card section">
+        <h2>Architecture Decision Records (ADRs)</h2>
+        <p>Accepted ADRs in <code>docs/adr/</code> (snapshot):</p>
+        <div class="table-wrap"><table>
+          <thead><tr><th>ADR</th><th>Title</th><th>Summary</th></tr></thead>
+          <tbody>
+            <tr><td><a href="https://github.com/rahulkj/coffer/blob/main/docs/adr/0001-record-architecture-decisions.md" target="_blank" rel="noopener">0001</a></td><td>Record architecture decisions</td><td>Adopt ADRs to document significant, durable design/security/operability decisions.</td></tr>
+            <tr><td><a href="https://github.com/rahulkj/coffer/blob/main/docs/adr/0002-go-monorepo-with-cofferd-and-keyring-binaries.md" target="_blank" rel="noopener">0002</a></td><td>Go monorepo with <code>cofferd</code> and <code>keyring</code></td><td>Single Go module with two binaries and clear <code>internal/</code> package boundaries.</td></tr>
+            <tr><td><a href="https://github.com/rahulkj/coffer/blob/main/docs/adr/0003-single-sql-store-supporting-postgres-and-sqlite.md" target="_blank" rel="noopener">0003</a></td><td>Single SQL store for Postgres and SQLite</td><td>One persistence layer with dialect handling confined to placeholders/DDL/migrations and portable query discipline.</td></tr>
+            <tr><td><a href="https://github.com/rahulkj/coffer/blob/main/docs/adr/0004-envelope-encryption-with-path-bound-aad.md" target="_blank" rel="noopener">0004</a></td><td>Envelope encryption with path-bound AAD</td><td>Per-secret DEKs, master-key wrapping, path-bound AAD, and efficient rewrap-based rotation.</td></tr>
+            <tr><td><a href="https://github.com/rahulkj/coffer/blob/main/docs/adr/0005-strict-hierarchical-secret-paths.md" target="_blank" rel="noopener">0005</a></td><td>Strict hierarchical secret paths</td><td>Reject-not-repair validation, constrained segment alphabet, and shared client/server rules to prevent ambiguity.</td></tr>
+            <tr><td><a href="https://github.com/rahulkj/coffer/blob/main/docs/adr/0006-authorization-by-prefix-grants.md" target="_blank" rel="noopener">0006</a></td><td>Authorization by prefix grants</td><td>Most-specific prefix decisions, admin bypass, no implicit global read, optional personal namespaces.</td></tr>
+            <tr><td><a href="https://github.com/rahulkj/coffer/blob/main/docs/adr/0007-http-api-conventions-and-no-bulk-endpoints.md" target="_blank" rel="noopener">0007</a></td><td>HTTP API conventions and no bulk endpoints</td><td>Consistent JSON API/error model and per-request authz/audit by avoiding bulk secret operations.</td></tr>
+            <tr><td><a href="https://github.com/rahulkj/coffer/blob/main/docs/adr/0008-server-side-secret-generation-and-rotation-semantics.md" target="_blank" rel="noopener">0008</a></td><td>Server-side generation and rotation semantics</td><td>Safe mint/rotate intent, conflict handling, disclosure/audit distinctions, and metadata-preserving behavior.</td></tr>
+            <tr><td><a href="https://github.com/rahulkj/coffer/blob/main/docs/adr/0009-typed-credentials-secret-versioning-and-audit.md" target="_blank" rel="noopener">0009</a></td><td>Typed credentials, versioning, and audit</td><td>Validated credential types, bounded version history, and auditable actions without leaking sensitive material.</td></tr>
+            <tr><td><a href="https://github.com/rahulkj/coffer/blob/main/docs/adr/0010-authentication-bootstrap-and-credential-hardening.md" target="_blank" rel="noopener">0010</a></td><td>Authentication, bootstrap, and hardening</td><td>Argon2id, hashed bearer tokens, bootstrap-once admin, login throttling, and operational hardening controls.</td></tr>
+            <tr><td><a href="https://github.com/rahulkj/coffer/blob/main/docs/adr/0011-deployment-packaging-and-release-strategy.md" target="_blank" rel="noopener">0011</a></td><td>Deployment, packaging, and release strategy</td><td>Multi-arch images, validated K8s renders, CI gates, reproducible release artifacts, and distribution constraints.</td></tr>
+          </tbody>
+        </table></div>
+      </section>
+
+      <section class="card section">
+        <h2>ADR &amp; documentation maintenance plan</h2>
+        <ul class="list-tight">
+          <li><strong>Baseline complete:</strong> initial ADR set (0001–0011) and index created in <code>docs/adr/</code>.</li>
+          <li><strong>Review/validation:</strong> maintainer verification against implementation, especially security-critical invariants.</li>
+          <li><strong>Gap follow-ups:</strong> add ADRs when stable decisions emerge (observability contract, backup/DR, retention lifecycle, threat model, compatibility policy).</li>
+          <li><strong>Governance:</strong> update/supersede ADRs with architectural changes; periodic drift audits; keep volatile details in API/README/code.</li>
+        </ul>
+        <p class="small">Full plan: <a href="https://github.com/rahulkj/coffer/blob/main/docs/PLAN.md" target="_blank" rel="noopener">docs/PLAN.md</a></p>
+      </section>
+    </div>
+  </main>
+
+  <footer class="footer"><div class="container small">Coffer architecture &amp; ADRs • <a href="https://github.com/rahulkj/coffer" target="_blank" rel="noopener">GitHub</a></div></footer>
+  <script src="../js/main.js"></script>
+</body>
+</html>
