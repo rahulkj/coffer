@@ -37,6 +37,45 @@ type sessionUser struct {
 	// Home is the caller's private namespace. It is derived, not stored, and
 	// is empty when the personal namespace is disabled.
 	Home string `json:"home,omitempty"`
+	// Token describes the credential this identity was reached with: a
+	// password session, or a named API token and the namespace/mode it is
+	// confined to. Empty kind on a pre-kind token reads as a session.
+	TokenKind      string     `json:"token_kind,omitempty"`
+	TokenName      string     `json:"token_name,omitempty"`
+	TokenNamespace string     `json:"token_namespace,omitempty"`
+	TokenCanRead   bool       `json:"token_can_read,omitempty"`
+	TokenCanWrite  bool       `json:"token_can_write,omitempty"`
+	TokenExpiresAt *time.Time `json:"token_expires_at,omitempty"`
+	// Namespaces is the caller's memberships, for `whoami` and for a
+	// client deciding which current-namespace to offer.
+	Namespaces []store.NamespaceMember `json:"namespaces,omitempty"`
+}
+
+// sessionUserFor builds the identity document for a login (tok freshly
+// minted) or a /me answer (tok the presented credential).
+func (s *Server) sessionUserFor(ctx context.Context, u *store.User, grants []store.Grant, tok *store.Token) sessionUser {
+	out := sessionUser{
+		ID: u.ID, Username: u.Username, Role: u.Role,
+		Grants: grants, Home: s.homeFor(u),
+	}
+	if tok != nil {
+		out.TokenKind = tok.Kind
+		if out.TokenKind == "" {
+			out.TokenKind = store.TokenKindSession
+		}
+		out.TokenName = tok.Name
+		out.TokenNamespace = tok.Namespace
+		out.TokenCanRead = tok.CanRead
+		out.TokenCanWrite = tok.CanWrite
+		if tok.IsAPI() && !tok.NeverExpires {
+			exp := tok.ExpiresAt
+			out.TokenExpiresAt = &exp
+		}
+	}
+	if memberships, err := s.store.MembershipsForUser(ctx, u.ID); err == nil {
+		out.Namespaces = memberships
+	}
+	return out
 }
 
 // handleLogin exchanges a username and password for a bearer token.
@@ -124,6 +163,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		ID:        newID(),
 		UserID:    user.ID,
 		TokenHash: tokenHash,
+		Kind:      store.TokenKindSession,
+		CanRead:   true,
+		CanWrite:  true,
 		CreatedAt: now,
 		ExpiresAt: now.Add(s.cfg.TokenTTL),
 	}
@@ -147,10 +189,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, loginResponse{
 		Token:     token,
 		ExpiresAt: tok.ExpiresAt,
-		User: sessionUser{
-			ID: user.ID, Username: user.Username, Role: user.Role,
-			Grants: grants, Home: s.homeFor(user),
-		},
+		User:      s.sessionUserFor(ctx, user, grants, tok),
 	})
 }
 
@@ -202,13 +241,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 // out what they have.
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r.Context())
-	writeJSON(w, http.StatusOK, sessionUser{
-		ID:       u.ID,
-		Username: u.Username,
-		Role:     u.Role,
-		Grants:   grantsFrom(r.Context()),
-		Home:     s.homeFor(u),
-	})
+	writeJSON(w, http.StatusOK, s.sessionUserFor(r.Context(), u, grantsFrom(r.Context()), tokenFrom(r.Context())))
 }
 
 // ---------------------------------------------------------------------------
@@ -452,6 +485,8 @@ func (s *Server) handlePutSecret(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.ensureNamespaceForWrite(r.Context(), &u, path)
+
 	sec := &store.Secret{
 		SecretMeta: store.SecretMeta{
 			Path:  path,
@@ -583,10 +618,12 @@ func (s *Server) handleListSecrets(w http.ResponseWriter, r *http.Request) {
 		if !overlaps(sec.Path, normalized) {
 			continue
 		}
-		if u.Role != store.RoleAdmin {
-			if _, acc := s.check(r.Context(), ActionRead, sec.Path); !acc.Allowed {
-				continue
-			}
+		// Checked for administrators too, not just non-admins: authorize
+		// bypasses grants for an admin, but s.check also applies the
+		// token scope, and an admin's scoped API token must not list
+		// outside its namespace just because its owner is an admin.
+		if _, acc := s.check(r.Context(), ActionRead, sec.Path); !acc.Allowed {
+			continue
 		}
 		if seen[sec.Path] {
 			continue
@@ -628,12 +665,29 @@ func overlaps(a, b string) bool {
 // cannot accidentally retain the context's identity past the request. The
 // zero User means "not authenticated" — authorize already refuses that, and
 // the returned Access carries the reason.
+//
+// Three gates. The presented token's own scope first (applies even to
+// administrators — an API token is not a session), then the prefix grants,
+// then namespace membership. Grants before membership is deliberate: a
+// denial that names the deciding grant ("grant on /tokens does not permit
+// write…") is the long-standing contract, and membership only gets to
+// refuse someone the grants would have admitted — where its message, the
+// fix for a different command, is the useful one. All three must pass.
 func (s *Server) check(ctx context.Context, action Action, path string) (store.User, Access) {
 	u := userFrom(ctx)
 	if u == nil {
 		return store.User{}, authorize(nil, nil, action, path)
 	}
-	return *u, authorize(u, grantsFrom(ctx), action, path)
+	if acc := s.tokenGate(ctx, action, path); !acc.Allowed {
+		return *u, acc
+	}
+	if acc := authorize(u, grantsFrom(ctx), action, path); !acc.Allowed {
+		return *u, acc
+	}
+	if acc := s.namespaceGate(ctx, u, action, path); !acc.Allowed {
+		return *u, acc
+	}
+	return *u, Access{Allowed: true, Reason: "allowed"}
 }
 
 // ---------------------------------------------------------------------------

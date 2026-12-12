@@ -74,6 +74,14 @@ blank variables.
   `vi .envrc`.
 * Authorization is per path — see the `grant` model: a CI user can hold
   `/prod/api-keys:read` without touching `/prod/database`. That boundary is
-  the same one every other `keyring` call hits; nothing is unuathenticated.
-* The 12-hour token TTL applies to sourced usage like any other: `keyring
-  login` again when a shell starts printing "invalid or expired token".
+  the same one every other `keyring` call hits; nothing is unauthenticated.
+* The 12-hour **session** token TTL applies to sourced usage like any
+  other: `keyring login` again when a shell starts printing "invalid or
+  expired token". For CI shells that should not log in at all, mint a
+  named token instead — `keyring tokens create --name envrc --namespace
+  prod --mode read` (never expires unless `--ttl` is given) — and source
+  with `COFFER_TOKEN=<value>`; it can read only inside `prod` and cannot
+  administer anything.
+* With a current namespace (`keyring namespace use prod`), the paths
+  above can drop their prefix: `_coffer_get database password` reads
+  `/prod/database`, because relative paths resolve under `/prod/`.

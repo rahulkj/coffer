@@ -240,6 +240,8 @@ func (s *Server) handleGenerateSecret(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.ensureNamespaceForWrite(r.Context(), &u, path)
+
 	sec := &store.Secret{
 		SecretMeta: store.SecretMeta{
 			Path:  path,

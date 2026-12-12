@@ -93,7 +93,11 @@ shasum -a 256 -c SHA256SUMS --ignore-missing
       <section class="card section">
         <h2>Recent notable changes (post-v1.2.1 snapshot)</h2>
         <ul class="list-tight">
-          <li><strong>Documentation:</strong> Added architecture decision records (ADRs 0001–0011), ADR index, and ADR maintenance plan (<code>docs/adr/</code>, <code>docs/PLAN.md</code>).</li>
+          <li><strong>Namespaces:</strong> first-segment tenants with server-side membership (reader/writer/admin), disable switch, and CLI current-namespace (<code>keyring namespace use prod</code>, <code>--namespace</code>, <code>COFFER_NAMESPACE</code>). Additive migration with backfill; rollback via <code>COFFER_NAMESPACES=false</code>. ADR 0012.</li>
+          <li><strong>Named API tokens:</strong> <code>keyring tokens create --name … --namespace … [--mode read|write] [--ttl 720h|30d|1y|never]</code> — shown once, namespace-scoped, revocable, unable to administer; omitted TTL means never expires unless the operator sets <code>COFFER_ALLOW_NEVER_TOKENS=false</code> / <code>COFFER_TOKEN_MAX_TTL</code>. Login sessions unchanged. ADR 0013.</li>
+          <li><strong>CLI:</strong> <code>keyring exec --env NAME=path -- cmd</code> (child exit code propagated), <code>keyring restore --version N</code>, <code>keyring completion bash|zsh|fish</code>; server-side audit filters (<code>--action/--path/--since/--until</code>).</li>
+          <li><strong>Operations:</strong> <code>cofferd rekey [--dry-run]</code> rewraps live rows and version history under the active key (offline, resumable); expired-token purge now runs at boot and daily.</li>
+          <li><strong>Documentation:</strong> Added architecture decision records (ADRs 0001–0013), ADR index, and ADR maintenance plan (<code>docs/adr/</code>, <code>docs/PLAN.md</code>).</li>
           <li><strong>Documentation site:</strong> Added static product website under <code>website/</code> with API docs, architecture/ADR summaries, workflows, diagrams, comparison matrix, and release notes.</li>
         </ul>
         <p class="small muted">This section reflects repository state at the time this site snapshot was generated and may not correspond to a published tag.</p>
@@ -106,6 +110,8 @@ shasum -a 256 -c SHA256SUMS --ignore-missing
           <li>For key rotation, ensure old keys remain available for decrypt/rewrap until migration is complete.</li>
           <li>Validate rendered manifests and run smoke/integration checks in your environment before rollout.</li>
           <li>Preserve auditability and access-control expectations by verifying grants, namespaces, and probe behavior after upgrades.</li>
+          <li>Namespace/token schema changes are additive and backfilled on boot (existing grants derive memberships; existing tokens become sessions) — no data migration step, but review <code>keyring namespace list</code> after upgrading.</li>
+          <li>Decide the forever-token policy before rollout: allowed by default (audited, metric-visible, revocable), or set <code>COFFER_ALLOW_NEVER_TOKENS=false</code> / <code>COFFER_TOKEN_MAX_TTL</code>.</li>
         </ul>
       </section>
     </div>

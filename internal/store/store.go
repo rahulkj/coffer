@@ -113,6 +113,7 @@ func Open(ctx context.Context, driver, dsn string) (*Store, error) {
 		db.SetMaxOpenConns(10)
 		db.SetMaxIdleConns(5)
 		db.SetConnMaxLifetime(30 * time.Minute)
+		db.SetConnMaxIdleTime(5 * time.Minute)
 	case DriverSQLite:
 		// SQLite allows one writer. More connections do not add parallelism;
 		// they add SQLITE_BUSY errors. One connection with a busy timeout
@@ -167,6 +168,33 @@ func (s *Store) SetMaxIdleConns(n int) {
 	if n >= 0 {
 		s.db.SetMaxIdleConns(n)
 	}
+}
+
+// SetConnMaxLifetime overrides how long a pooled connection may live
+// before it is recycled. Recycling matters behind a TCP load balancer or
+// a Postgres restart, where a pooled connection can silently become a
+// dead one; 0 means no expiry (the SQLite setting, where the "pool" is
+// the process's own file handle).
+func (s *Store) SetConnMaxLifetime(d time.Duration) {
+	if d >= 0 {
+		s.db.SetConnMaxLifetime(d)
+	}
+}
+
+// SetConnMaxIdleTime overrides how long an idle pooled connection is kept
+// before it is closed. Together with MaxIdleConns this bounds the
+// connections a scaled-down pool holds against Postgres between bursts.
+func (s *Store) SetConnMaxIdleTime(d time.Duration) {
+	if d >= 0 {
+		s.db.SetConnMaxIdleTime(d)
+	}
+}
+
+// PoolMaxOpenConns reports the configured pool ceiling, for the startup
+// log line that lets an operator eyeball replicas × ceiling against
+// Postgres max_connections before the database does it for them.
+func (s *Store) PoolMaxOpenConns() int {
+	return s.db.Stats().MaxOpenConnections
 }
 
 // Ping checks the database is reachable. Used by /readyz, which must answer
@@ -275,16 +303,78 @@ type Grant struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// Token kinds. A session token comes from a password login and carries the
+// server-wide TTL; an API token is minted for a service, is named, is scoped
+// to one namespace and a read/write mode, and may have no expiry at all.
+const (
+	TokenKindSession = "session"
+	TokenKindAPI     = "api"
+)
+
+// NeverExpiresAt is the expires_at stored for a token that never expires.
+// expires_at stays NOT NULL (dropping that portably across both dialects
+// would mean rebuilding the table), so "never" is this far-future sentinel
+// plus NeverExpires — the flag is the authority, the sentinel only keeps
+// the column and the text comparisons in PurgeExpiredTokens honest.
+var NeverExpiresAt = time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
+
 // Token is a bearer credential's server-side record. TokenHash is the only
 // representation of the token that exists here.
+//
+// Kind is "" on rows written before kinds existed; every reader treats ""
+// as a session token, which is what those rows are.
 type Token struct {
-	ID         string     `json:"id"`
-	UserID     string     `json:"user_id"`
-	TokenHash  string     `json:"-"`
-	CreatedAt  time.Time  `json:"created_at"`
-	ExpiresAt  time.Time  `json:"expires_at"`
-	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
-	Revoked    bool       `json:"revoked"`
+	ID           string     `json:"id"`
+	UserID       string     `json:"user_id"`
+	TokenHash    string     `json:"-"`
+	Name         string     `json:"name,omitempty"`
+	Kind         string     `json:"kind,omitempty"`
+	Namespace    string     `json:"namespace,omitempty"`
+	CanRead      bool       `json:"can_read"`
+	CanWrite     bool       `json:"can_write"`
+	NeverExpires bool       `json:"never_expires,omitempty"`
+	CreatedAt    time.Time  `json:"created_at"`
+	ExpiresAt    time.Time  `json:"expires_at"`
+	LastUsedAt   *time.Time `json:"last_used_at,omitempty"`
+	Revoked      bool       `json:"revoked"`
+}
+
+// IsAPI reports whether the token is a named API token rather than a login
+// session. The empty kind of a pre-kind row is a session, so this is the
+// one place that decides it.
+func (t *Token) IsAPI() bool { return t != nil && t.Kind == TokenKindAPI }
+
+// Namespace is a named tenant: the first segment of every path it owns.
+// Flat by design — see paths.ValidateNamespace.
+type Namespace struct {
+	Name        string    `json:"name"`
+	Description string    `json:"description,omitempty"`
+	Disabled    bool      `json:"disabled"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+	CreatedBy   string    `json:"created_by"`
+}
+
+// Namespace roles, widest first. A role is a ceiling on top of the prefix
+// grants, never a substitute for them: a reader member still needs a read
+// grant, and a writer member's write is still bounded by grant prefixes.
+const (
+	NamespaceRoleAdmin  = "admin"
+	NamespaceRoleWriter = "writer"
+	NamespaceRoleReader = "reader"
+)
+
+// NamespaceMember is one user's membership of one namespace. Disabled
+// (the namespace's flag, joined in by MembershipsForUser) lets the auth
+// path answer the namespace gate from the memberships it already loaded
+// for the request, instead of a second lookup per secret checked.
+type NamespaceMember struct {
+	Namespace string    `json:"namespace"`
+	UserID    string    `json:"user_id"`
+	Username  string    `json:"username,omitempty"`
+	Role      string    `json:"role"`
+	Disabled  bool      `json:"disabled,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // SecretMeta is a secret's non-secret metadata — everything a `keyring ls`
@@ -362,13 +452,36 @@ CREATE TABLE IF NOT EXISTS grants (
 );
 
 CREATE TABLE IF NOT EXISTS tokens (
-    id           TEXT PRIMARY KEY,
-    user_id      TEXT NOT NULL,
-    token_hash   TEXT NOT NULL UNIQUE,
-    created_at   TEXT NOT NULL,
-    expires_at   TEXT NOT NULL,
-    last_used_at TEXT,
-    revoked      INTEGER NOT NULL DEFAULT 0
+    id            TEXT PRIMARY KEY,
+    user_id       TEXT NOT NULL,
+    token_hash    TEXT NOT NULL UNIQUE,
+    name          TEXT NOT NULL DEFAULT '',
+    kind          TEXT NOT NULL DEFAULT 'session',
+    namespace     TEXT NOT NULL DEFAULT '',
+    can_read      INTEGER NOT NULL DEFAULT 1,
+    can_write     INTEGER NOT NULL DEFAULT 1,
+    never_expires INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL,
+    expires_at    TEXT NOT NULL,
+    last_used_at  TEXT,
+    revoked       INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS namespaces (
+    name        TEXT PRIMARY KEY,
+    description TEXT NOT NULL DEFAULT '',
+    disabled    INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    created_by  TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS namespace_members (
+    namespace  TEXT NOT NULL,
+    user_id    TEXT NOT NULL,
+    role       TEXT NOT NULL DEFAULT 'reader',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (namespace, user_id)
 );
 
 CREATE TABLE IF NOT EXISTS secrets (
@@ -424,6 +537,7 @@ CREATE INDEX IF NOT EXISTS idx_audit_actor_id ON audit_log (actor, id);
 CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log (at);
 CREATE INDEX IF NOT EXISTS idx_tokens_user ON tokens (user_id);
 CREATE INDEX IF NOT EXISTS idx_tokens_expires ON tokens (expires_at);
+CREATE INDEX IF NOT EXISTS idx_ns_members_user ON namespace_members (user_id);
 `, blob, autoInc)
 
 	// Postgres' default collation cannot use the primary-key btree for a
@@ -482,6 +596,28 @@ func (s *Store) Migrate(ctx context.Context) error {
 	// automatically on every boot: an old row becomes a `value`, which is
 	// exactly what it was.
 	if err := s.ensureColumn(ctx, "secrets", "type", "type TEXT NOT NULL DEFAULT 'value'"); err != nil {
+		return err
+	}
+	// The token columns arrived with named API tokens. Existing rows are
+	// sessions (kind='session', the column default) with read+write — the
+	// scope fields are ignored for sessions, so the defaults only have to
+	// be harmless, and then correct for the next token a caller writes.
+	for _, col := range []struct{ name, def string }{
+		{"name", "name TEXT NOT NULL DEFAULT ''"},
+		{"kind", "kind TEXT NOT NULL DEFAULT 'session'"},
+		{"namespace", "namespace TEXT NOT NULL DEFAULT ''"},
+		{"can_read", "can_read INTEGER NOT NULL DEFAULT 1"},
+		{"can_write", "can_write INTEGER NOT NULL DEFAULT 1"},
+		{"never_expires", "never_expires INTEGER NOT NULL DEFAULT 0"},
+	} {
+		if err := s.ensureColumn(ctx, "tokens", col.name, col.def); err != nil {
+			return err
+		}
+	}
+	// Namespaces backfilled from what already exists, so an upgraded store
+	// enforces memberships that match the access people already have
+	// rather than locking everyone out of paths they could read yesterday.
+	if err := s.backfillNamespaces(ctx); err != nil {
 		return err
 	}
 	return nil

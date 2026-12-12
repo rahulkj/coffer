@@ -24,6 +24,8 @@ Establish and maintain a complete, accurate set of Architecture Decision Records
   - `0009` Typed credentials, secret versioning, and audit logging
   - `0010` Authentication, bootstrap, and credential hardening
   - `0011` Deployment, packaging, and release strategy
+  - `0012` Namespaces as first-segment tenants over prefix grants (amends `0006`)
+  - `0013` Named, namespace-scoped API tokens (amends `0010`)
 
 ## Phase 1 — Review and validation (short term)
 
@@ -49,7 +51,7 @@ Potential follow-up ADR candidates (create only if/when decisions are explicit a
 - **Observability/metrics contract:** exposure, auth model, cardinality/label policy, and operational expectations.
 - **Backup/restore and disaster recovery posture:** DB/key material handling, restore procedures, and operational responsibilities.
 - **Secret retention/version lifecycle:** version retention limits, pruning/compaction policy (if introduced), and audit retention.
-- **Multi-tenancy/namespacing evolution:** if personal namespaces or org/team models change.
+- **Multi-tenancy/namespacing evolution:** done — ADR 0012 (first-segment namespaces + membership ceiling). Per-namespace master keys / storage-column namespaces remain candidates only if isolation requirements outgrow the shared-tree model.
 - **Threat model & security boundaries:** explicit trust boundaries, attacker assumptions, and non-goals.
 - **Compatibility/deprecation policy:** API/CLI/config compatibility guarantees and migration strategy.
 

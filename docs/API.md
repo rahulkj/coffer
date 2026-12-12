@@ -10,10 +10,13 @@ JSON only; request and response bodies are UTF-8 JSON.
 - **Content type**: send `Content-Type: application/json` on requests with a
   body. Responses are `application/json; charset=utf-8`.
 - **Authentication**: every endpoint except `/healthz`, `/readyz`, `/docs` and
-  `POST /api/v1/auth/login` requires `Authorization: Bearer <token>`. Tokens
-  are obtained from login and live for `COFFER_TOKEN_TTL` (default 12h).
-  `/metrics` accepts either an admin session or the server's
-  `COFFER_METRICS_TOKEN`.
+  `POST /api/v1/auth/login` requires `Authorization: Bearer <token>`. Two
+  kinds of token exist. A **session token** comes from login and lives for
+  `COFFER_TOKEN_TTL` (default 12h). A **named API token** (see
+  [API tokens](#api-tokens)) is minted by a session, is confined to one
+  namespace and a read/write mode, may expire or never expire, and can
+  never administer users, namespaces or tokens. `/metrics` accepts either
+  an admin session or the server's `COFFER_METRICS_TOKEN`.
 - **Request id**: every response carries `X-Request-ID`. A caller-supplied
   value is echoed when it is 1–64 characters of `[A-Za-z0-9._-]`; otherwise a
   fresh id is generated. The same id appears in the server's structured log.
@@ -93,6 +96,56 @@ For non-admins, `grants` is the list of `{user_id, prefix, can_read,
 can_write, created_at}` entries, including the implicit personal-home grant.
 `home` is the caller's private namespace (see [Authorization](#authorization));
 it is omitted when `COFFER_PERSONAL_NAMESPACE=false`.
+
+The response also describes the presented credential (`token_kind` —
+`session` or `api` — plus, for an API token, `token_name`,
+`token_namespace` and its mode) and the caller's namespace memberships
+(`namespaces`). A login answer carries the same fields for the freshly
+minted session token.
+
+## API tokens
+
+Named, scoped credentials for services. Only a **session** token may
+create or revoke one; an API token presenting itself here gets `403`.
+
+### `POST /api/v1/auth/tokens`
+
+Request body (max 4 KiB):
+
+```json
+{ "name": "ci-deploy", "namespace": "prod", "can_read": true, "can_write": false, "ttl_seconds": 2592000 }
+```
+
+- `name` required (letters, digits, `. _ -`, ≤64); unique among the
+  caller's live tokens (`409` on a clash).
+- `namespace` required — a token is always confined to one namespace.
+- `can_read`/`can_write`: at least one; write implies read.
+- `ttl_seconds`: positive, or **omitted/null for a token that never
+  expires** (the documented default). Zero is a `400`. Finite lifetimes
+  are refused above `COFFER_TOKEN_MAX_TTL` when set; never-expiring
+  tokens are refused when `COFFER_ALLOW_NEVER_TOKENS=false`.
+- The scope must be no wider than the minting session's own access to
+  `/<namespace>` (checked with the ordinary authorization rules);
+  wider is a `400` naming the deciding grant.
+
+Response `201 Created`: the token metadata plus `"token"` — the raw
+value, shown **once**. Only its SHA-256 hash is stored.
+
+### `GET /api/v1/auth/tokens`
+
+The caller's own tokens (sessions included), newest first. Optional
+`?namespace=prod` filter. Hashes are never returned — there is no field
+for one.
+
+### `GET /api/v1/auth/tokens/{id}`
+
+One of the caller's tokens, by id or by name.
+
+### `DELETE /api/v1/auth/tokens/{id}`
+
+Revoke by id or name. Idempotent (`200` when already revoked).
+
+Audit verbs: `token.create`, `token.revoke`.
 
 ## Secrets
 
@@ -279,6 +332,67 @@ Response `200 OK` (`generateResponse`):
 Audit verbs: `secret.generate` for a new path, `secret.rotate` for an
 overwrite, plus `secret.read` when the value is revealed.
 
+## Namespaces
+
+A namespace is a named tenant over the **first path segment**: every
+secret under `/prod/…` belongs to namespace `prod`. Namespaces are flat
+(one segment, same alphabet as a path segment, `users` reserved) and are
+registered in the server; there are no namespace-scoped secret routes —
+the namespace is in the path, so `/api/v1/secrets/{path...}` stays the
+one canonical route.
+
+Registration is enforced as a **membership ceiling** in front of the
+grant check (see [Authorization](#authorization)): a registered
+namespace refuses non-members, `reader` members cannot write, and a
+disabled namespace refuses everyone non-admin. An unregistered first
+segment keeps the legacy grant-only behaviour, and a namespace
+crystallises on first write (the writer becomes a member) and from
+existing grants — so granting `/team_a:read,write` is enough to start,
+and `POST /api/v1/namespaces` is for naming a tenant deliberately.
+Disable enforcement entirely with `COFFER_NAMESPACES=false`.
+
+### `GET /api/v1/namespaces`
+
+Every registered namespace with the caller's `member_role` (counts and
+members only for members and global admins).
+
+### `POST /api/v1/namespaces` (global admin, session token)
+
+Body `{ "name": "prod", "description": "…" }` → `201`. The creator
+becomes a namespace admin and gains `/<name>:read,write`.
+
+### `GET /api/v1/namespaces/{ns}`
+
+One namespace with members and secret count. Non-members get `403`.
+
+### `PATCH /api/v1/namespaces/{ns}`
+
+Namespace admin or global admin. Body: any subset of
+`{description, disabled}`.
+
+### `DELETE /api/v1/namespaces/{ns}` (global admin, session token)
+
+Refuses a non-empty namespace with `409` unless `?purge=true`, which
+also deletes every secret and version in it.
+
+### `GET /api/v1/namespaces/{ns}/members`
+
+Members of a namespace (members and global admins only).
+
+### `POST /api/v1/namespaces/{ns}/members`
+
+Namespace admin or global admin. Body `{ "user": "alice", "role": "reader" }`
+(`admin`|`writer`|`reader`). Also raises the user's grant on `/<ns>` to
+the membership's level (never narrows an existing grant).
+
+### `DELETE /api/v1/namespaces/{ns}/members/{user}`
+
+Namespace admin or global admin. Removing the last namespace admin is a
+`409`. Grants are untouched — removing membership already cuts access.
+
+Audit verbs: `namespace.create`, `namespace.update`, `namespace.delete`,
+`namespace.member.add`, `namespace.member.remove`.
+
 ## Users (admin only)
 
 All user-management routes require the `admin` role; non-admins get `403`.
@@ -357,7 +471,10 @@ Response `200 OK`:
 
 ### `GET /api/v1/audit`
 
-Admin only. Query: `limit` (default 100, max 1000), `actor` (filter).
+Admin only. Query (all filters combine, server-side): `limit` (default
+100, max 1000), `actor`, `action`, `outcome` (`allow`/`deny`), `path`
+(segment-aware prefix), `since`/`until` (RFC 3339, inclusive), `before`
+(exclusive id cursor for paging).
 
 Response `200 OK`:
 
@@ -373,7 +490,10 @@ Response `200 OK`:
 
 Actions include `auth.login`, `auth.logout`, `secret.read`, `secret.write`,
 `secret.delete`, `secret.generate`, `secret.rotate`, `user.create`,
-`user.update`, `user.delete`. The log carries paths and outcomes, never values.
+`user.update`, `user.delete`, `token.create`, `token.revoke`,
+`namespace.create`, `namespace.update`, `namespace.delete`,
+`namespace.member.add`, `namespace.member.remove`. The log carries paths
+and outcomes, never values.
 
 ## Health
 
@@ -445,6 +565,14 @@ so `/services//api` and `/services/api` are not the same path.
   narrow it. Disable the feature with `COFFER_PERSONAL_NAMESPACE=false`.
 - Non-admins: most-specific (longest) matching grant decides; read is implied
   by write; delete is implied by write. A grant that can rewrite can delete.
+- **Token scope first**: a named API token additionally confines every
+  request to its namespace and mode, including for an administrator owner.
+  API tokens can never administer (users, namespaces, tokens, audit).
+- **Namespace membership second-to-last**: for a *registered* namespace the
+  caller must be a member (after the grant check passes); `reader`
+  members cannot write; a disabled namespace refuses. Unregistered first
+  segments and one's own `/users/<name>` home are decided by grants alone.
+  Disable with `COFFER_NAMESPACES=false`.
 - Listings are intersected with the caller's read grants in SQL.
 - Denial messages name the deciding grant and the path.
 - Audit and request-log addresses honor `X-Forwarded-For` only when the peer is

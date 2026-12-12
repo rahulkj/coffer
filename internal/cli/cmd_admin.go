@@ -474,6 +474,10 @@ func cmdAudit(fs *flag.FlagSet, args []string) error {
 	var (
 		limit  = fs.Int("limit", 50, "how many entries to fetch (max 1000)")
 		actor  = fs.String("actor", "", "only entries for this username")
+		action = fs.String("action", "", "only entries with this action (e.g. secret.read, token.create)")
+		path   = fs.String("path", "", "only entries under this path prefix")
+		since  = fs.String("since", "", "only entries at or after this RFC3339 time")
+		until  = fs.String("until", "", "only entries at or before this RFC3339 time")
 		deny   = fs.Bool("denied", false, "only entries that were denied")
 		follow = fs.Bool("f", false, "keep printing new entries until interrupted")
 	)
@@ -484,7 +488,7 @@ func cmdAudit(fs *flag.FlagSet, args []string) error {
 		return err
 	}
 	if fs.NArg() > 0 {
-		return usagef("usage: keyring audit [--limit N] [--actor U] [--denied]")
+		return usagef("usage: keyring audit [--limit N] [--actor U] [--action A] [--path P] [--since T] [--until T] [--denied]")
 	}
 	if *limit < 1 || *limit > 1000 {
 		return usagef("--limit must be between 1 and 1000, got %d", *limit)
@@ -494,15 +498,28 @@ func cmdAudit(fs *flag.FlagSet, args []string) error {
 		return err
 	}
 
-	if *follow {
-		return auditFollow(client, *limit, *actor, *deny)
-	}
-
+	// Every filter goes to the server, in the query. Filtering here over
+	// the newest LIMIT rows would report "no denials" whenever the
+	// denials fell outside the window — the one false negative an audit
+	// log must never produce.
 	q := url.Values{}
 	q.Set("limit", fmt.Sprint(*limit))
-	if *actor != "" {
-		q.Set("actor", *actor)
+	for k, v := range map[string]string{
+		"actor": *actor, "action": *action, "path": *path,
+		"since": *since, "until": *until,
+	} {
+		if v != "" {
+			q.Set(k, v)
+		}
 	}
+	if *deny {
+		q.Set("outcome", "deny")
+	}
+
+	if *follow {
+		return auditFollow(client, q, *deny)
+	}
+
 	raw, err := client.Get("/api/v1/audit", q)
 	if err != nil {
 		return explainAdminError(err, "read the audit log")
@@ -516,29 +533,11 @@ func cmdAudit(fs *flag.FlagSet, args []string) error {
 		return fmt.Errorf("could not read the server's response: %w", err)
 	}
 
-	entries := payload.Entries
-	if *deny {
-		var only []auditEntry
-		for _, e := range entries {
-			if e.Outcome == "deny" {
-				only = append(only, e)
-			}
-		}
-		entries = only
-	}
-	if *deny || *actor != "" {
-		// Filtering client-side after a filtered request would otherwise
-		// report the server's count, which no longer matches what is on
-		// screen. Rebuild the document so --json agrees with the table.
-		raw, _ = json.Marshal(map[string]any{"entries": entries, "count": len(entries)})
-		payload.Entries, payload.Count = entries, len(entries)
-	}
-
 	if out.JSON {
 		out.Emit(raw, nil)
 		return nil
 	}
-	printAudit(entries)
+	printAudit(payload.Entries)
 	return nil
 }
 
@@ -589,16 +588,11 @@ func printAudit(entries []auditEntry) {
 // no streaming endpoint, and adding one for this would be a second
 // authentication surface to get right in exchange for saving a client-side
 // loop.
-func auditFollow(client *Client, limit int, actor string, deny bool) error {
+func auditFollow(client *Client, q url.Values, deny bool) error {
 	seen := map[string]bool{}
 	first := true
 
 	for {
-		q := url.Values{}
-		q.Set("limit", fmt.Sprint(limit))
-		if actor != "" {
-			q.Set("actor", actor)
-		}
 		raw, err := client.Get("/api/v1/audit", q)
 		if err != nil {
 			return explainAdminError(err, "read the audit log")

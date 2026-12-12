@@ -23,6 +23,8 @@ This directory contains Architecture Decision Records (ADRs) for **Coffer**, the
 | [0009](0009-typed-credentials-secret-versioning-and-audit.md) | Typed credentials, secret versioning, and audit logging | Accepted |
 | [0010](0010-authentication-bootstrap-and-credential-hardening.md) | Authentication, bootstrap, and credential hardening | Accepted |
 | [0011](0011-deployment-packaging-and-release-strategy.md) | Deployment, packaging, and release strategy | Accepted |
+| [0012](0012-namespaces-as-first-segment-tenants.md) | Namespaces as first-segment tenants over prefix grants | Accepted (amends 0006) |
+| [0013](0013-named-scoped-api-tokens.md) | Named, namespace-scoped API tokens distinct from login sessions | Accepted (amends 0010) |
 
 ## Creating a new ADR
 

@@ -167,6 +167,15 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	// Memberships follow grants: a namespace a grant touches is a
+	// namespace the user is a member of, so granting access never leaves
+	// the membership gate to refuse a user the grants just admitted.
+	if err := s.syncMemberships(r.Context(), u, grants); err != nil {
+		_ = s.store.DeleteUser(r.Context(), u.ID)
+		s.log.Error("sync namespace memberships failed", "err", err, "username", username)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
 
 	s.audit(r.Context(), "user.create", admin.Username, s.clientIP(r), "allow")
 	writeJSON(w, http.StatusCreated, userResponse{
@@ -319,6 +328,11 @@ func (s *Server) handlePatchUser(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := s.store.ReplaceGrants(r.Context(), target.ID, grants); err != nil {
 			s.log.Error("replace grants failed", "err", err, "username", name)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		if err := s.syncMemberships(r.Context(), target, grants); err != nil {
+			s.log.Error("sync namespace memberships failed", "err", err, "username", name)
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
@@ -514,8 +528,33 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {
 		return
 	}
-	actor := r.URL.Query().Get("actor")
-	entries, err := s.store.ListAudit(r.Context(), limitFrom(r, 100, 1000), actor)
+	q := r.URL.Query()
+	for _, param := range []string{"since", "until"} {
+		if v := q.Get(param); v != "" {
+			if _, err := time.Parse(time.RFC3339, v); err != nil {
+				writeError(w, http.StatusBadRequest, param+" must be an RFC3339 timestamp, got "+v)
+				return
+			}
+		}
+	}
+	filter := store.AuditFilter{
+		Actor:      q.Get("actor"),
+		Action:     q.Get("action"),
+		Outcome:    q.Get("outcome"),
+		PathPrefix: q.Get("path"),
+		Since:      q.Get("since"),
+		Until:      q.Get("until"),
+		Limit:      limitFrom(r, 100, 1000),
+	}
+	if v := q.Get("before"); v != "" {
+		id, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || id <= 0 {
+			writeError(w, http.StatusBadRequest, "before must be a positive audit entry id")
+			return
+		}
+		filter.BeforeID = id
+	}
+	entries, err := s.store.ListAuditFiltered(r.Context(), filter)
 	if err != nil {
 		s.log.Error("list audit failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal error")

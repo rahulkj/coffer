@@ -4,7 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"sort"
 	"strings"
+
+	"github.com/rahulkj/coffer/internal/paths"
 )
 
 // ---------------------------------------------------------------------------
@@ -180,6 +183,7 @@ func (s *Store) DeleteUser(ctx context.Context, userID string) error {
 	for _, q := range []string{
 		`DELETE FROM grants WHERE user_id = ?`,
 		`DELETE FROM tokens WHERE user_id = ?`,
+		`DELETE FROM namespace_members WHERE user_id = ?`,
 		`DELETE FROM users WHERE id = ?`,
 	} {
 		res, err := tx.ExecContext(ctx, s.rebind(q), userID)
@@ -295,16 +299,57 @@ func (s *Store) AllGrants(ctx context.Context) ([]Grant, error) {
 // Tokens
 // ---------------------------------------------------------------------------
 
+// tokenColumns is the one projection every token read shares, so a column
+// added to tokens is added in exactly one place and no reader silently
+// drops it.
+const tokenColumns = `id, user_id, token_hash, name, kind, namespace, can_read, can_write, never_expires, created_at, expires_at, last_used_at, revoked`
+
+// scanToken reads one row of tokenColumns into a Token. A kind or scope
+// column missing from a very old row scans as its zero value, which
+// IsAPI and the auth path both read as a session token.
+func scanToken(row interface{ Scan(...any) error }) (*Token, error) {
+	var (
+		t                     Token
+		created, expires      string
+		lastUsed              sql.NullString
+		canRead, canWrite     int
+		neverExpires, revoked int
+	)
+	if err := row.Scan(&t.ID, &t.UserID, &t.TokenHash, &t.Name, &t.Kind, &t.Namespace,
+		&canRead, &canWrite, &neverExpires, &created, &expires, &lastUsed, &revoked); err != nil {
+		return nil, err
+	}
+	t.CanRead = canRead != 0
+	t.CanWrite = canWrite != 0
+	t.NeverExpires = neverExpires != 0
+	t.CreatedAt = parseTime(created)
+	t.ExpiresAt = parseTime(expires)
+	t.LastUsedAt = parseNullTime(lastUsed)
+	t.Revoked = revoked != 0
+	return &t, nil
+}
+
 // CreateToken stores the hash of a freshly minted token.
+//
+// An empty Kind is normalized to a session here, at the one write site, so
+// a caller that predates kinds cannot mint an unkinded row that a later
+// reader has to guess at.
 func (s *Store) CreateToken(ctx context.Context, t *Token) error {
+	if t.Kind == "" {
+		t.Kind = TokenKindSession
+	}
+	if t.NeverExpires {
+		t.ExpiresAt = NeverExpiresAt
+	}
 	var lastUsed any
 	if t.LastUsedAt != nil {
 		lastUsed = t.LastUsedAt.UTC().Format("2006-01-02T15:04:05Z07:00")
 	}
 	_, err := s.db.ExecContext(ctx, s.rebind(`
-		INSERT INTO tokens (id, user_id, token_hash, created_at, expires_at, last_used_at, revoked)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`),
-		t.ID, t.UserID, t.TokenHash,
+		INSERT INTO tokens (id, user_id, token_hash, name, kind, namespace, can_read, can_write, never_expires, created_at, expires_at, last_used_at, revoked)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+		t.ID, t.UserID, t.TokenHash, t.Name, t.Kind, t.Namespace,
+		boolToInt(t.CanRead), boolToInt(t.CanWrite), boolToInt(t.NeverExpires),
 		t.CreatedAt.UTC().Format("2006-01-02T15:04:05Z07:00"),
 		t.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z07:00"),
 		lastUsed, boolToInt(t.Revoked))
@@ -317,28 +362,73 @@ func (s *Store) CreateToken(ctx context.Context, t *Token) error {
 // TokenByHash looks a token up by its hash. The raw token never reaches the
 // store, so a query log or a slow-query trace cannot capture one.
 func (s *Store) TokenByHash(ctx context.Context, hash string) (*Token, error) {
-	var (
-		t        Token
-		created  string
-		expires  string
-		lastUsed sql.NullString
-		revoked  int
-	)
-	err := s.db.QueryRowContext(ctx, s.rebind(`
-		SELECT id, user_id, token_hash, created_at, expires_at, last_used_at, revoked
-		FROM tokens WHERE token_hash = ?`), hash).
-		Scan(&t.ID, &t.UserID, &t.TokenHash, &created, &expires, &lastUsed, &revoked)
+	row := s.db.QueryRowContext(ctx, s.rebind(`
+		SELECT `+tokenColumns+`
+		FROM tokens WHERE token_hash = ?`), hash)
+	t, err := scanToken(row)
 	if isNotFound(err) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, fmt.Errorf("get token: %w", err)
 	}
-	t.CreatedAt = parseTime(created)
-	t.ExpiresAt = parseTime(expires)
-	t.LastUsedAt = parseNullTime(lastUsed)
-	t.Revoked = revoked != 0
-	return &t, nil
+	return t, nil
+}
+
+// ListTokensForUser returns one user's tokens, newest first. Hashes are
+// scanned (the projection is shared) but callers must not serialize them —
+// Token.TokenHash is `json:"-"`, so a listing cannot leak one by accident.
+func (s *Store) ListTokensForUser(ctx context.Context, userID string) ([]Token, error) {
+	rows, err := s.db.QueryContext(ctx, s.rebind(`
+		SELECT `+tokenColumns+`
+		FROM tokens WHERE user_id = ? ORDER BY created_at DESC, id ASC`), userID)
+	if err != nil {
+		return nil, fmt.Errorf("list tokens: %w", err)
+	}
+	defer rows.Close()
+	var out []Token
+	for rows.Next() {
+		t, err := scanToken(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan token: %w", err)
+		}
+		out = append(out, *t)
+	}
+	return out, rows.Err()
+}
+
+// TokenForUser finds one of a user's tokens by id, falling back to name —
+// a name is what a person remembers (`keyring tokens revoke ci-deploy`),
+// an id is what a script captured. Scoped to the user either way: naming
+// somebody else's token is a not-found, not a permission probe.
+func (s *Store) TokenForUser(ctx context.Context, userID, idOrName string) (*Token, error) {
+	rows, err := s.db.QueryContext(ctx, s.rebind(`
+		SELECT `+tokenColumns+`
+		FROM tokens WHERE user_id = ? AND (id = ? OR name = ?)
+		ORDER BY created_at DESC LIMIT 1`), userID, idOrName, idOrName)
+	if err != nil {
+		return nil, fmt.Errorf("get token: %w", err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return nil, ErrNotFound
+	}
+	return scanToken(rows)
+}
+
+// CountNeverExpiringTokens counts live tokens that will never expire, for
+// the metric that makes a pile of forever credentials visible.
+func (s *Store) CountNeverExpiringTokens(ctx context.Context) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM tokens WHERE never_expires = 1 AND revoked = 0`).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("count never-expiring tokens: %w", err)
+	}
+	return n, nil
 }
 
 // AuthByTokenHash resolves a bearer token to its token, user and grants in one
@@ -353,7 +443,7 @@ func (s *Store) TokenByHash(ctx context.Context, hash string) (*Token, error) {
 // authorize() depends on.
 func (s *Store) AuthByTokenHash(ctx context.Context, hash string) (*Token, *User, []Grant, error) {
 	rows, err := s.db.QueryContext(ctx, s.rebind(`
-		SELECT t.id, t.user_id, t.token_hash, t.created_at, t.expires_at, t.last_used_at, t.revoked,
+		SELECT t.id, t.user_id, t.token_hash, t.name, t.kind, t.namespace, t.can_read, t.can_write, t.never_expires, t.created_at, t.expires_at, t.last_used_at, t.revoked,
 		       u.id, u.username, u.role, u.disabled, u.created_at, u.updated_at,
 		       g.user_id, g.prefix, g.can_read, g.can_write, g.created_at
 		FROM tokens t
@@ -367,28 +457,25 @@ func (s *Store) AuthByTokenHash(ctx context.Context, hash string) (*Token, *User
 	defer rows.Close()
 
 	var (
-		tok          Token
-		user         User
-		tokenCreated string
-		tokenExpires string
-		lastUsed     sql.NullString
-		revoked      int
-		userRole     string
-		userDisabled int
-		userCreated  string
-		userUpdated  string
-		gUserID      sql.NullString
-		gPrefix      sql.NullString
-		gRead        sql.NullInt64
-		gWrite       sql.NullInt64
-		gCreated     sql.NullString
-		found        bool
-		grants       []Grant
+		tok                         Token
+		user                        User
+		tokenCreated, tokenExpires  string
+		tokenCanRead, tokenCanWrite int
+		tokenNever, tokenRevoked    int
+		lastUsed                    sql.NullString
+		userRole                    string
+		userDisabled                int
+		userCreated, userUpdated    string
+		gUserID, gPrefix, gCreated  sql.NullString
+		gRead, gWrite               sql.NullInt64
+		found                       bool
+		grants                      []Grant
 	)
 	for rows.Next() {
 		if err := rows.Scan(
-			&tok.ID, &tok.UserID, &tok.TokenHash,
-			&tokenCreated, &tokenExpires, &lastUsed, &revoked,
+			&tok.ID, &tok.UserID, &tok.TokenHash, &tok.Name, &tok.Kind, &tok.Namespace,
+			&tokenCanRead, &tokenCanWrite, &tokenNever,
+			&tokenCreated, &tokenExpires, &lastUsed, &tokenRevoked,
 			&user.ID, &user.Username, &userRole,
 			&userDisabled, &userCreated, &userUpdated,
 			&gUserID, &gPrefix, &gRead, &gWrite, &gCreated,
@@ -396,10 +483,13 @@ func (s *Store) AuthByTokenHash(ctx context.Context, hash string) (*Token, *User
 			return nil, nil, nil, fmt.Errorf("scan auth identity: %w", err)
 		}
 		if !found {
+			tok.CanRead = tokenCanRead != 0
+			tok.CanWrite = tokenCanWrite != 0
+			tok.NeverExpires = tokenNever != 0
 			tok.CreatedAt = parseTime(tokenCreated)
 			tok.ExpiresAt = parseTime(tokenExpires)
 			tok.LastUsedAt = parseNullTime(lastUsed)
-			tok.Revoked = revoked != 0
+			tok.Revoked = tokenRevoked != 0
 			user.Role = Role(userRole)
 			user.Disabled = userDisabled != 0
 			user.CreatedAt = parseTime(userCreated)
@@ -774,6 +864,53 @@ func (s *Store) Rekey(ctx context.Context, path, wantKeyID, newKeyID string, wra
 	return nil
 }
 
+// AllSecretVersions returns every version row's ciphertext, for the rekey
+// path — the same consumer as AllSecrets, one table over. A rekey that
+// moved only the live rows would leave history decryptable solely under
+// the retired key, which is the key the operator is about to drop.
+func (s *Store) AllSecretVersions(ctx context.Context) ([]Secret, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT path, version, type, key_id, wrapped_dek, nonce, ciphertext, note,
+		       created_at, created_by
+		FROM secret_versions ORDER BY path, version`)
+	if err != nil {
+		return nil, fmt.Errorf("all secret versions: %w", err)
+	}
+	defer rows.Close()
+
+	var out []Secret
+	for rows.Next() {
+		var (
+			sec     Secret
+			created string
+		)
+		if err := rows.Scan(&sec.Path, &sec.Version, &sec.Type, &sec.KeyID, &sec.WrappedDEK,
+			&sec.Nonce, &sec.Ciphertext, &sec.Note, &created, &sec.UpdatedBy); err != nil {
+			return nil, fmt.Errorf("scan secret version: %w", err)
+		}
+		sec.CreatedAt = parseTime(created)
+		sec.UpdatedAt = sec.CreatedAt
+		out = append(out, sec)
+	}
+	return out, rows.Err()
+}
+
+// RekeyVersion is Rekey for one history row: same key_id pin, same
+// wrapper-only update, keyed by (path, version).
+func (s *Store) RekeyVersion(ctx context.Context, path string, version int, wantKeyID, newKeyID string, wrappedDEK []byte) error {
+	res, err := s.db.ExecContext(ctx, s.rebind(`
+		UPDATE secret_versions SET key_id = ?, wrapped_dek = ? WHERE path = ? AND version = ? AND key_id = ?`),
+		newKeyID, wrappedDEK, path, version, wantKeyID)
+	if err != nil {
+		return fmt.Errorf("rekey version: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // CountSecrets reports how many secrets exist. Shown by `keyring status`
 // without disclosing any of them.
 func (s *Store) CountSecrets(ctx context.Context) (int, error) {
@@ -795,6 +932,373 @@ func (s *Store) SecretsByPrefixCount(ctx context.Context, prefix string) (int, e
 		return 0, fmt.Errorf("count secrets by prefix: %w", err)
 	}
 	return n, nil
+}
+
+// ---------------------------------------------------------------------------
+// Namespaces
+// ---------------------------------------------------------------------------
+
+// firstSegment is paths.NamespaceOf under a store-local name: this package
+// derives ownership from stored paths, it does not validate them.
+func firstSegment(p string) string { return paths.NamespaceOf(p) }
+
+// CreateNamespace inserts a namespace row. A duplicate is ErrConflict.
+func (s *Store) CreateNamespace(ctx context.Context, ns *Namespace) error {
+	now := s.now()
+	ns.CreatedAt = parseTime(now)
+	ns.UpdatedAt = parseTime(now)
+	_, err := s.db.ExecContext(ctx, s.rebind(`
+		INSERT INTO namespaces (name, description, disabled, created_at, updated_at, created_by)
+		VALUES (?, ?, ?, ?, ?, ?)`),
+		ns.Name, ns.Description, boolToInt(ns.Disabled), now, now, ns.CreatedBy)
+	if err != nil {
+		if isConflict(err) {
+			return fmt.Errorf("%w: namespace %q", ErrConflict, ns.Name)
+		}
+		return fmt.Errorf("create namespace: %w", err)
+	}
+	return nil
+}
+
+func scanNamespace(row interface{ Scan(...any) error }) (*Namespace, error) {
+	var (
+		ns               Namespace
+		disabled         int
+		created, updated string
+	)
+	if err := row.Scan(&ns.Name, &ns.Description, &disabled, &created, &updated, &ns.CreatedBy); err != nil {
+		return nil, err
+	}
+	ns.Disabled = disabled != 0
+	ns.CreatedAt = parseTime(created)
+	ns.UpdatedAt = parseTime(updated)
+	return &ns, nil
+}
+
+// GetNamespace returns one namespace by name.
+func (s *Store) GetNamespace(ctx context.Context, name string) (*Namespace, error) {
+	row := s.db.QueryRowContext(ctx, s.rebind(`
+		SELECT name, description, disabled, created_at, updated_at, created_by
+		FROM namespaces WHERE name = ?`), name)
+	ns, err := scanNamespace(row)
+	if isNotFound(err) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get namespace: %w", err)
+	}
+	return ns, nil
+}
+
+// ListNamespaces returns every namespace, name order.
+func (s *Store) ListNamespaces(ctx context.Context) ([]Namespace, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT name, description, disabled, created_at, updated_at, created_by
+		FROM namespaces ORDER BY name`)
+	if err != nil {
+		return nil, fmt.Errorf("list namespaces: %w", err)
+	}
+	defer rows.Close()
+	var out []Namespace
+	for rows.Next() {
+		ns, err := scanNamespace(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan namespace: %w", err)
+		}
+		out = append(out, *ns)
+	}
+	return out, rows.Err()
+}
+
+// UpdateNamespace changes a namespace's description and/or disabled flag.
+func (s *Store) UpdateNamespace(ctx context.Context, name, description string, disabled bool) error {
+	res, err := s.db.ExecContext(ctx, s.rebind(`
+		UPDATE namespaces SET description = ?, disabled = ?, updated_at = ? WHERE name = ?`),
+		description, boolToInt(disabled), s.now(), name)
+	if err != nil {
+		return fmt.Errorf("update namespace: %w", err)
+	}
+	return requireRow(res)
+}
+
+// DeleteNamespace removes the namespace row and its memberships. Secrets
+// are the caller's concern: DeleteNamespaceSecrets must run first when a
+// purge was chosen, and the handler refuses a non-empty namespace without
+// one, so this never silently orphans ciphertext.
+func (s *Store) DeleteNamespace(ctx context.Context, name string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("delete namespace: %w", err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM namespace_members WHERE namespace = ?`), name); err != nil {
+		return fmt.Errorf("delete namespace members: %w", err)
+	}
+	res, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM namespaces WHERE name = ?`), name)
+	if err != nil {
+		return fmt.Errorf("delete namespace: %w", err)
+	}
+	if err := requireRow(res); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// NamespaceSecretCount counts secrets owned by a namespace (path is the
+// namespace or sits under it — segment-aware, the same rule ListSecrets
+// uses, so /prod never counts /production).
+func (s *Store) NamespaceSecretCount(ctx context.Context, name string) (int, error) {
+	prefix := "/" + name
+	var n int
+	err := s.db.QueryRowContext(ctx, s.rebind(`
+		SELECT COUNT(*) FROM secrets WHERE path = ? OR path LIKE ? ESCAPE '\'`),
+		prefix, escapeLike(prefix)+"/%").Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("count namespace secrets: %w", err)
+	}
+	return n, nil
+}
+
+// DeleteNamespaceSecrets removes every secret and version under a
+// namespace, in one transaction. Only the purge path calls this, after an
+// explicit operator choice.
+func (s *Store) DeleteNamespaceSecrets(ctx context.Context, name string) (int, error) {
+	prefix := "/" + name
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("purge namespace: %w", err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, s.rebind(`
+		DELETE FROM secret_versions WHERE path = ? OR path LIKE ? ESCAPE '\'`),
+		prefix, escapeLike(prefix)+"/%"); err != nil {
+		return 0, fmt.Errorf("purge namespace versions: %w", err)
+	}
+	res, err := tx.ExecContext(ctx, s.rebind(`
+		DELETE FROM secrets WHERE path = ? OR path LIKE ? ESCAPE '\'`),
+		prefix, escapeLike(prefix)+"/%")
+	if err != nil {
+		return 0, fmt.Errorf("purge namespace secrets: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("purge namespace: %w", err)
+	}
+	return int(n), nil
+}
+
+// UpsertMember sets one user's membership role in a namespace, creating
+// the row if needed. An existing admin membership is never downgraded by
+// an upsert: a grant-sync that re-derives "writer" from a write grant must
+// not quietly strip the person who administers the namespace.
+func (s *Store) UpsertMember(ctx context.Context, namespace, userID, role string) error {
+	if existing, err := s.MemberFor(ctx, namespace, userID); err == nil && existing.Role == NamespaceRoleAdmin && role != NamespaceRoleAdmin {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, s.rebind(`
+		INSERT INTO namespace_members (namespace, user_id, role, created_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT (namespace, user_id) DO UPDATE SET role = excluded.role`),
+		namespace, userID, role, s.now())
+	if err != nil {
+		return fmt.Errorf("set namespace member: %w", err)
+	}
+	return nil
+}
+
+// MemberFor returns one membership, or ErrNotFound.
+func (s *Store) MemberFor(ctx context.Context, namespace, userID string) (*NamespaceMember, error) {
+	row := s.db.QueryRowContext(ctx, s.rebind(`
+		SELECT m.namespace, m.user_id, u.username, m.role, m.created_at
+		FROM namespace_members m JOIN users u ON u.id = m.user_id
+		WHERE m.namespace = ? AND m.user_id = ?`), namespace, userID)
+	var (
+		m       NamespaceMember
+		created string
+	)
+	if err := row.Scan(&m.Namespace, &m.UserID, &m.Username, &m.Role, &created); err != nil {
+		if isNotFound(err) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("get namespace member: %w", err)
+	}
+	m.CreatedAt = parseTime(created)
+	return &m, nil
+}
+
+// ListMembers returns a namespace's members, username order.
+func (s *Store) ListMembers(ctx context.Context, namespace string) ([]NamespaceMember, error) {
+	rows, err := s.db.QueryContext(ctx, s.rebind(`
+		SELECT m.namespace, m.user_id, u.username, m.role, m.created_at
+		FROM namespace_members m JOIN users u ON u.id = m.user_id
+		WHERE m.namespace = ? ORDER BY u.username`), namespace)
+	if err != nil {
+		return nil, fmt.Errorf("list namespace members: %w", err)
+	}
+	defer rows.Close()
+	var out []NamespaceMember
+	for rows.Next() {
+		var (
+			m       NamespaceMember
+			created string
+		)
+		if err := rows.Scan(&m.Namespace, &m.UserID, &m.Username, &m.Role, &created); err != nil {
+			return nil, fmt.Errorf("scan namespace member: %w", err)
+		}
+		m.CreatedAt = parseTime(created)
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// MembershipsForUser returns the namespaces one user belongs to, for the
+// whoami response and the namespace gate. The namespace's disabled flag
+// rides along (LEFT JOIN — a membership whose namespace row was purged
+// out from under it reads as enabled and is then refused by the gate's
+// own existence check), so the gate needs no second query for a member.
+func (s *Store) MembershipsForUser(ctx context.Context, userID string) ([]NamespaceMember, error) {
+	rows, err := s.db.QueryContext(ctx, s.rebind(`
+		SELECT m.namespace, m.user_id, u.username, m.role, COALESCE(n.disabled, 0), m.created_at
+		FROM namespace_members m
+		JOIN users u ON u.id = m.user_id
+		LEFT JOIN namespaces n ON n.name = m.namespace
+		WHERE m.user_id = ? ORDER BY m.namespace`), userID)
+	if err != nil {
+		return nil, fmt.Errorf("list memberships: %w", err)
+	}
+	defer rows.Close()
+	var out []NamespaceMember
+	for rows.Next() {
+		var (
+			m        NamespaceMember
+			created  string
+			disabled int
+		)
+		if err := rows.Scan(&m.Namespace, &m.UserID, &m.Username, &m.Role, &disabled, &created); err != nil {
+			return nil, fmt.Errorf("scan membership: %w", err)
+		}
+		m.Disabled = disabled != 0
+		m.CreatedAt = parseTime(created)
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// DeleteMember removes one membership.
+func (s *Store) DeleteMember(ctx context.Context, namespace, userID string) error {
+	res, err := s.db.ExecContext(ctx, s.rebind(`
+		DELETE FROM namespace_members WHERE namespace = ? AND user_id = ?`), namespace, userID)
+	if err != nil {
+		return fmt.Errorf("delete namespace member: %w", err)
+	}
+	return requireRow(res)
+}
+
+// backfillNamespaces derives namespace rows (and, for a row it has just
+// created, memberships) from the secrets and grants already stored.
+//
+// It runs on every boot but is careful about what "again" means: a row
+// that already exists is left entirely alone, memberships included, so an
+// administrator who removed a member is not undone by a restart. Only a
+// namespace this call creates gets memberships derived from grants —
+// which is the upgrade case, where the grants are the only record of who
+// had access to what.
+func (s *Store) backfillNamespaces(ctx context.Context) error {
+	names := map[string]bool{}
+	addName := func(p string) {
+		if ns := firstSegment(p); ns != "" && ns != "users" {
+			names[ns] = true
+		}
+	}
+
+	rows, err := s.db.QueryContext(ctx, `SELECT path FROM secrets`)
+	if err != nil {
+		return fmt.Errorf("backfill namespaces: %w", err)
+	}
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			rows.Close()
+			return fmt.Errorf("backfill namespaces: %w", err)
+		}
+		addName(p)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("backfill namespaces: %w", err)
+	}
+	rows.Close()
+
+	type grantRow struct {
+		userID   string
+		prefix   string
+		canWrite bool
+	}
+	var grants []grantRow
+	grows, err := s.db.QueryContext(ctx, `SELECT user_id, prefix, can_write FROM grants`)
+	if err != nil {
+		return fmt.Errorf("backfill namespaces: %w", err)
+	}
+	for grows.Next() {
+		var g grantRow
+		var w int
+		if err := grows.Scan(&g.userID, &g.prefix, &w); err != nil {
+			grows.Close()
+			return fmt.Errorf("backfill namespaces: %w", err)
+		}
+		g.canWrite = w != 0
+		grants = append(grants, g)
+		addName(g.prefix)
+	}
+	if err := grows.Err(); err != nil {
+		grows.Close()
+		return fmt.Errorf("backfill namespaces: %w", err)
+	}
+	grows.Close()
+
+	ordered := make([]string, 0, len(names))
+	for n := range names {
+		ordered = append(ordered, n)
+	}
+	sort.Strings(ordered)
+	for _, name := range ordered {
+		created := false
+		if _, err := s.GetNamespace(ctx, name); err != nil {
+			if !isNotFound(err) {
+				return fmt.Errorf("backfill namespaces: %w", err)
+			}
+			if err := s.CreateNamespace(ctx, &Namespace{Name: name}); err != nil {
+				if !isConflict(err) {
+					return fmt.Errorf("backfill namespaces: %w", err)
+				}
+			} else {
+				created = true
+			}
+		}
+		if !created {
+			continue
+		}
+		// Membership from grants: writer if any grant under this namespace
+		// can write, else reader. The grant itself still decides prefixes;
+		// this only records that the user was already inside the fence.
+		roles := map[string]string{}
+		for _, g := range grants {
+			if firstSegment(g.prefix) != name {
+				continue
+			}
+			if g.canWrite {
+				roles[g.userID] = NamespaceRoleWriter
+			} else if _, ok := roles[g.userID]; !ok {
+				roles[g.userID] = NamespaceRoleReader
+			}
+		}
+		for userID, role := range roles {
+			if err := s.UpsertMember(ctx, name, userID, role); err != nil {
+				return fmt.Errorf("backfill namespaces: %w", err)
+			}
+		}
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------------------
@@ -822,32 +1326,82 @@ func (s *Store) AppendAudit(ctx context.Context, e AuditEntry) error {
 	return nil
 }
 
+// AuditFilter narrows an audit listing. Every field is optional; the
+// zero filter is the whole log, newest first, bounded by Limit.
+//
+// Filtering lives here rather than in the CLI: a client-side filter over
+// the newest LIMIT rows reports "no denials" whenever the denials fell
+// outside the window, which is exactly the false negative an audit log
+// exists to prevent.
+type AuditFilter struct {
+	Actor      string
+	Action     string
+	Outcome    string
+	PathPrefix string
+	Since      string // RFC3339, inclusive
+	Until      string // RFC3339, inclusive
+	BeforeID   int64  // exclusive cursor: entries with id < BeforeID
+	Limit      int
+}
+
 // ListAudit returns the newest entries first. `limit` bounds the response;
 // an unbounded audit query against a long-lived store is a memory hazard.
 func (s *Store) ListAudit(ctx context.Context, limit int, actor string) ([]AuditEntry, error) {
+	return s.ListAuditFiltered(ctx, AuditFilter{Actor: actor, Limit: limit})
+}
+
+// ListAuditFiltered returns the entries matching f, newest first. The
+// query is assembled from fixed clause strings with ? placeholders — every
+// caller-supplied value travels as an argument, and rebind rewrites the
+// placeholders for Postgres like every other query in this package.
+func (s *Store) ListAuditFiltered(ctx context.Context, f AuditFilter) ([]AuditEntry, error) {
+	limit := f.Limit
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
 
 	var (
-		rows *sql.Rows
-		err  error
+		clauses []string
+		args    []any
 	)
-	if actor != "" {
-		rows, err = s.db.QueryContext(ctx, s.rebind(`
-			SELECT id, at, actor, action, path, remote_addr, outcome
-			FROM audit_log WHERE actor = ?
-			ORDER BY id DESC LIMIT ?`), actor, limit)
-	} else {
-		// rebind here too: this branch has a placeholder as much as the one
-		// above it does, and an unbound LIMIT ? fails on Postgres while
-		// working fine on SQLite — which is exactly how a dialect bug hides
-		// behind a green local run.
-		rows, err = s.db.QueryContext(ctx, s.rebind(`
-			SELECT id, at, actor, action, path, remote_addr, outcome
-			FROM audit_log
-			ORDER BY id DESC LIMIT ?`), limit)
+	add := func(clause string, vals ...any) {
+		clauses = append(clauses, clause)
+		args = append(args, vals...)
 	}
+	if f.Actor != "" {
+		add("actor = ?", f.Actor)
+	}
+	if f.Action != "" {
+		add("action = ?", f.Action)
+	}
+	if f.Outcome != "" {
+		add("outcome = ?", f.Outcome)
+	}
+	if f.PathPrefix != "" {
+		// Segment-aware, like every other prefix match in this package:
+		// /prod must not match /production.
+		add(`(path = ? OR path LIKE ? ESCAPE '\')`, f.PathPrefix, escapeLike(f.PathPrefix)+"/%")
+	}
+	if f.Since != "" {
+		add("at >= ?", f.Since)
+	}
+	if f.Until != "" {
+		add("at <= ?", f.Until)
+	}
+	if f.BeforeID > 0 {
+		add("id < ?", f.BeforeID)
+	}
+
+	q := `
+		SELECT id, at, actor, action, path, remote_addr, outcome
+		FROM audit_log`
+	if len(clauses) > 0 {
+		q += " WHERE " + strings.Join(clauses, " AND ")
+	}
+	q += " ORDER BY id DESC LIMIT ?"
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, s.rebind(q), args...)
 	if err != nil {
 		return nil, fmt.Errorf("list audit: %w", err)
 	}

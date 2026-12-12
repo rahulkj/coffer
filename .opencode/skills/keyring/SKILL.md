@@ -80,6 +80,29 @@ keyring keygen -e     # same as --env
 server is mid-rolling. There is **no positional password** — use the env
 or prompt. `COFFER_PASSWORD` is the scripted form.
 
+## Namespaces, tokens, exec/restore
+
+```sh
+keyring namespace use prod          # local: relative paths → /prod/…
+keyring --namespace stage get db/pass --raw   # global flag BEFORE the sub-command
+keyring tokens create --name ci --namespace prod --mode read --ttl 720h
+keyring tokens create --name ci --namespace prod   # default: read, NEVER expires
+keyring tokens list --never; keyring tokens revoke ci
+COFFER_TOKEN=<value> keyring get db/pass --raw   # the CI form; scope = prod+mode
+keyring exec --env DB_PASS=/prod/db/pass -- ./deploy.sh   # child exit code propagates
+keyring restore /prod/db/pass --version 3 --force
+keyring completion bash
+```
+
+Rules that bite: `--namespace` is global only before the sub-command
+(after it, it is the command's own flag — `tokens create`). With no
+current namespace, relative paths keep the legacy root-relative reading.
+A token's value prints **once** at creation (stdout, or `--out` 0600);
+sessions stay `COFFER_TOKEN_TTL`-bounded, API tokens default to never
+expiring and can neither mint nor administer — `whoami` says so when the
+presented credential is an API token. `exec` passes the child's exit code
+through via `exitCodeError` instead of flattening it to 1.
+
 ## Generating and rotating
 
 `passgen` works with **no server, no session and no network**. That is the

@@ -100,13 +100,57 @@ keyring rotate /prod/tls/app</code></pre>
       </section>
 
       <section class="card section">
+        <h2>2b. Namespaces, API tokens, exec and restore</h2>
+        <div class="grid grid-2">
+          <div>
+            <h3>Work inside a namespace</h3>
+<pre><code># Register a tenant and make it current (admin creates; use is local)
+keyring namespace create prod --use
+keyring namespace members add prod alice --role writer
+
+# Relative paths resolve under /prod/ while it is current
+printf 's3cr3t' | keyring set db/password
+keyring get db/password --raw        # /prod/db/password
+keyring ls                           # the /prod subtree
+keyring --namespace stage get db/password --raw
+
+keyring namespace use -              # back to the previous namespace
+keyring namespace use none           # legacy root-relative behaviour</code></pre>
+            <p class="small muted">Membership is a ceiling over grants: a registered namespace refuses non-members even with a covering grant, and <code>reader</code> members cannot write. <code>users</code> stays reserved for personal homes.</p>
+          </div>
+          <div>
+            <h3>Service tokens, exec, restore</h3>
+<pre><code># Named API token: value shown once. Omit --ttl for never-expiring.
+keyring tokens create --name ci --namespace prod --mode read --ttl 720h
+keyring tokens create --name ci --namespace prod        # read, never expires
+keyring tokens list --never
+keyring tokens revoke ci
+
+# Automation uses it like any other token — scoped to prod, read-only
+COFFER_TOKEN=&lt;value&gt; keyring get db/password --raw
+
+# exec: secrets into one child's environment only; exit code propagates
+keyring exec --env DB_PASS=/prod/db/password -- ./deploy.sh
+
+# restore an earlier version as a new version (history preserved)
+keyring get /prod/db/password --versions 5
+keyring restore /prod/db/password --version 3 --force</code></pre>
+            <p class="small muted">Login sessions still expire after <code>COFFER_TOKEN_TTL</code> (12h); only API tokens may be long-lived, and they can never mint tokens or administer. Operators can refuse forever tokens with <code>COFFER_ALLOW_NEVER_TOKENS=false</code>.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="card section">
         <h2>3. Export and import (no bulk endpoint)</h2>
         <p>Transfers are implemented as multiple ordinary requests, each authorized and audited on its own path. This preserves least privilege and audit fidelity.</p>
-<pre><code># Export secrets readable by the current identity
-keyring export --out backup.json
+<pre><code># Export secrets readable by the current identity (--force: no TTY to confirm on)
+keyring export --out backup.json --force
+keyring export /team_a --format yaml --out team_a.yaml --force
 
-# Import secrets from document
-keyring import --in backup.json
+# Import secrets from document (--dry-run first to see what would change)
+keyring import --file backup.json --dry-run
+keyring import --file backup.json --force
+cat backup.yaml | keyring import --force
 
 # Use --json and scripting flags as needed for automation</code></pre>
         <ul class="list-tight">
@@ -138,10 +182,12 @@ keyring users grant bob   --grant /:read</code></pre>
 <pre><code># Recent audit events
 keyring audit
 
-# Filters/examples
+# Filters/examples (applied server-side, so nothing is missed off-page)
 keyring audit --actor alice
 keyring audit --denied
-keyring audit -f            # follow/tail mode (if supported by CLI version)</code></pre>
+keyring audit --action token.create --path /prod
+keyring audit --since 2026-12-01T00:00:00Z --until 2026-12-02T00:00:00Z
+keyring audit -f            # follow/tail mode</code></pre>
             <ul class="list-tight">
               <li>Audit is useful for access review, denied-request debugging, and verifying disclosure-related actions.</li>
               <li>Secret values and tokens are not recorded in audit entries.</li>
@@ -153,11 +199,11 @@ keyring audit -f            # follow/tail mode (if supported by CLI version)</co
       <section class="card section">
         <h2>5. API automation workflow</h2>
         <ol class="list-tight">
-          <li>Authenticate via <code>POST /api/v1/auth/login</code> and store bearer token securely in runtime context.</li>
-          <li>Use token in <code>Authorization: Bearer &lt;token&gt;</code> for secret/user/audit operations.</li>
+          <li>Prefer a <strong>named API token</strong> over a shared password for services: mint one scoped to a namespace+mode with <code>POST /api/v1/auth/tokens</code> (session token required) — or let a human run <code>keyring tokens create --name ci --namespace prod --ttl 720h</code> once. Deliver it as <code>COFFER_TOKEN</code>.</li>
+          <li>Use token in <code>Authorization: Bearer &lt;token&gt;</code> for secret operations inside its namespace.</li>
           <li>Handle standard error envelope and status codes (<code>400/401/403/404/409/429/5xx</code>).</li>
           <li>Correlate requests/logs with <code>X-Request-ID</code>.</li>
-          <li>Logout/revoke token when session ends (<code>POST /api/v1/auth/logout</code>).</li>
+          <li>Revoke when done: session logout for sessions (<code>POST /api/v1/auth/logout</code>), <code>DELETE /api/v1/auth/tokens/{name}</code> for API tokens. API tokens themselves cannot mint, revoke, or administer.</li>
         </ol>
         <p>See <a href="api.html">API documentation</a> for endpoint details and examples.</p>
       </section>
@@ -184,7 +230,8 @@ make smoke
 # Manifest render/validate (example pattern)
 SITE_NAME=coffer IMAGE=... PLATFORM=vm DOMAIN_NAME=... \
 DB_DRIVER=pg DATABASE_URL=... COFFER_MASTER_KEY=... \
-  envsubst &lt; k8s/deployment.yaml | go run ./ci validate-manifest -</code></pre>
+  envsubst &lt; k8s/deployment.yaml &gt; /tmp/rendered.yaml
+go run ./ci validate-manifest /tmp/rendered.yaml</code></pre>
             <ul class="list-tight">
               <li>Keep probes distinct: <code>/healthz</code> (process) vs <code>/readyz</code> (DB dependency).</li>
               <li>Treat registry/auth/platform constraints as part of pipeline correctness (see deploy/CI references in repo).</li>
@@ -198,9 +245,12 @@ DB_DRIVER=pg DATABASE_URL=... COFFER_MASTER_KEY=... \
         <ol class="list-tight">
           <li>Generate a new master key (<code>keyring keygen</code>) and assign a new active key ID.</li>
           <li>Configure server with new active key and move previous key into old/decrypt-only key set.</li>
-          <li>Restart/roll out so new writes use active key while old records remain readable.</li>
-          <li>Run rewrap process/tooling as provided to migrate wrapped DEKs to active key.</li>
-          <li>Remove old key from configuration only after rewrap completion and verification.</li>
+          <li>Restart/roll out so new writes use active key while old records remain readable (old key stays in <code>COFFER_OLD_KEYS</code>, decrypt-only).</li>
+          <li>With the server stopped, rewrap every DEK — live rows <em>and</em> version history — offline:
+            <pre><code>cofferd rekey --dry-run   # count what would move, write nothing
+cofferd rekey             # resumable; rows already on the active key are skipped</code></pre>
+          </li>
+          <li>Remove the old key from configuration only after rekey completion and a read-back check (including <code>--versions</code> history).</li>
         </ol>
         <p class="small muted">Exact env/config names and operational steps must follow deployment setup (<code>COFFER_MASTER_KEY</code>, <code>COFFER_ACTIVE_KEY_ID</code>, <code>COFFER_OLD_KEYS</code> and release-specific tooling).</p>
       </section>

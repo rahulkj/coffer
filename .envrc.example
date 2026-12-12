@@ -52,8 +52,12 @@ export DATABASE_URL='postgres://coffer:change-me@db-host:5432/coffer?sslmode=req
 # Per-replica connection pool. The default is 10 open / 5 idle. Adding
 # replicas multiplies this, so lower it when scaling out rather than raising
 # max_connections on the database to match an unbounded client count.
+# Pool per replica: replicas x COFFER_DB_MAX_OPEN_CONNS must stay below
+# Postgres max_connections (stock default 100), with headroom to spare.
 # export COFFER_DB_MAX_OPEN_CONNS=10
 # export COFFER_DB_MAX_IDLE_CONNS=5
+# export COFFER_DB_CONN_MAX_LIFETIME=30m
+# export COFFER_DB_CONN_MAX_IDLE_TIME=5m
 
 # -----------------------------------------------------------------------
 # Encryption keys
@@ -94,6 +98,12 @@ export COFFER_ADMIN_PASSWORD=''
 # -----------------------------------------------------------------------
 export COFFER_LISTEN=':8080'
 export COFFER_TOKEN_TTL=12h
+# Named API tokens: uncomment to refuse never-expiring ones, and/or to cap
+# finite lifetimes. Defaults allow never-expiring and impose no cap.
+# export COFFER_ALLOW_NEVER_TOKENS=false
+# export COFFER_TOKEN_MAX_TTL=8760h
+# Namespace membership enforcement (default on); "false" is the rollback.
+# export COFFER_NAMESPACES=false
 export COFFER_LOG_LEVEL=info
 
 # Number of pods for `make render`/`ci/build-deploy.sh`. CI uses

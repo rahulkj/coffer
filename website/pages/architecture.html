@@ -40,8 +40,8 @@
             <h3>Components</h3>
             <ul class="list-tight">
               <li><strong><code>cofferd</code></strong> — Go HTTP server: auth, authorization, secret handlers, generate/rotate, audit, bootstrap, health/metrics/docs.</li>
-              <li><strong><code>keyring</code></strong> — Go CLI: login/session management, secret CRUD, find/list/export/import, passgen/certgen/rotate, user/admin and audit commands.</li>
-              <li><strong>Database</strong> — Postgres or SQLite via a single store layer; stores users, grants, tokens, encrypted secret records/versions, and audit events.</li>
+              <li><strong><code>keyring</code></strong> — Go CLI: login/session management, namespace working-folder + registry, secret CRUD, find/list/export/import, passgen/certgen/rotate/restore, exec env injection, tokens, user/admin and audit commands.</li>
+              <li><strong>Database</strong> — Postgres or SQLite via a single store layer; stores users, grants, namespaces/memberships, tokens (sessions + named API tokens), encrypted secret records/versions, and audit events.</li>
               <li><strong>Crypto ring</strong> — master-key-backed envelope encryption/decryption and rewrap operations.</li>
             </ul>
           </div>
@@ -53,7 +53,8 @@ internal/server/  HTTP routes, handlers, authz, bootstrap, hardening
 internal/store/   one SQL layer for Postgres + SQLite
 internal/crypto/  envelope encryption (only plaintext boundary)
 internal/auth/    password hashing, token minting/verification
-internal/paths/   strict path validation and prefix matching
+internal/paths/   strict path validation, prefix matching, namespace names
+internal/ttl/     human token lifetimes (h/d/w/y, never/unlimited)
 internal/cli/     CLI commands, client, rendering, config
 internal/credtype typed credential validation/handling
 internal/rng/     CSPRNG helpers for generated credentials
@@ -75,7 +76,7 @@ ci/, k8s/, Formula/ delivery and packaging assets</code></pre>
             </ul>
             <h3>Authentication &amp; hardening</h3>
             <ul class="list-tight">
-              <li>Argon2id password verification; bearer tokens with TTL and revocation (hashed at rest).</li>
+              <li>Argon2id password verification; bearer tokens hashed at rest and revocable — session tokens bounded by <code>COFFER_TOKEN_TTL</code>, named API tokens scoped to a namespace+mode with optional (or no) expiry under operator policy (<code>COFFER_ALLOW_NEVER_TOKENS</code>, <code>COFFER_TOKEN_MAX_TTL</code>).</li>
               <li>Uniform login failure messaging, per-address login rate limiting, trusted-proxy-aware client attribution.</li>
               <li>One-time bootstrap admin creation when DB has no users (prevents stale bootstrap reset).</li>
               <li>Separate <code>/healthz</code> (liveness) and <code>/readyz</code> (DB-aware readiness).</li>
@@ -87,6 +88,7 @@ ci/, k8s/, Formula/ delivery and packaging assets</code></pre>
               <li>Grants are prefix-scoped capabilities (<code>read</code>/<code>write</code>).</li>
               <li>Most-specific matching prefix determines the decision; no implicit global read for non-admins.</li>
               <li>Admins bypass grants; non-admin users may receive implicit personal namespace (<code>/users/&lt;name&gt;</code>).</li>
+              <li>Three gates, narrowest first: an API token's own namespace/mode scope (binds even admins), then prefix grants, then namespace membership — a registered first-segment tenant requires membership (<code>reader</code> cannot write, disabled refuses), while unregistered segments stay grant-only for compatibility.</li>
               <li>Denied and allowed actions are auditable with actionable context.</li>
             </ul>
             <h3>API &amp; operational invariants</h3>
@@ -117,6 +119,8 @@ ci/, k8s/, Formula/ delivery and packaging assets</code></pre>
             <tr><td><a href="https://github.com/rahulkj/coffer/blob/main/docs/adr/0009-typed-credentials-secret-versioning-and-audit.md" target="_blank" rel="noopener">0009</a></td><td>Typed credentials, versioning, and audit</td><td>Validated credential types, bounded version history, and auditable actions without leaking sensitive material.</td></tr>
             <tr><td><a href="https://github.com/rahulkj/coffer/blob/main/docs/adr/0010-authentication-bootstrap-and-credential-hardening.md" target="_blank" rel="noopener">0010</a></td><td>Authentication, bootstrap, and hardening</td><td>Argon2id, hashed bearer tokens, bootstrap-once admin, login throttling, and operational hardening controls.</td></tr>
             <tr><td><a href="https://github.com/rahulkj/coffer/blob/main/docs/adr/0011-deployment-packaging-and-release-strategy.md" target="_blank" rel="noopener">0011</a></td><td>Deployment, packaging, and release strategy</td><td>Multi-arch images, validated K8s renders, CI gates, reproducible release artifacts, and distribution constraints.</td></tr>
+            <tr><td><a href="https://github.com/rahulkj/coffer/blob/main/docs/adr/0012-namespaces-as-first-segment-tenants.md" target="_blank" rel="noopener">0012</a></td><td>Namespaces as first-segment tenants (amends 0006)</td><td>Registered namespaces with membership ceilings over grants, CLI current-namespace resolution, and zero AAD migration; <code>COFFER_NAMESPACES=false</code> rollback.</td></tr>
+            <tr><td><a href="https://github.com/rahulkj/coffer/blob/main/docs/adr/0013-named-scoped-api-tokens.md" target="_blank" rel="noopener">0013</a></td><td>Named, scoped API tokens (amends 0010)</td><td>Session vs API token kinds; per-token TTL including never-expire defaults under operator policy; scope intersection per request; API tokens can never administer.</td></tr>
           </tbody>
         </table></div>
       </section>
@@ -124,7 +128,7 @@ ci/, k8s/, Formula/ delivery and packaging assets</code></pre>
       <section class="card section">
         <h2>ADR &amp; documentation maintenance plan</h2>
         <ul class="list-tight">
-          <li><strong>Baseline complete:</strong> initial ADR set (0001–0011) and index created in <code>docs/adr/</code>.</li>
+          <li><strong>Baseline complete:</strong> initial ADR set (0001–0013, with 0012/0013 amending 0006/0010) and index created in <code>docs/adr/</code>.</li>
           <li><strong>Review/validation:</strong> maintainer verification against implementation, especially security-critical invariants.</li>
           <li><strong>Gap follow-ups:</strong> add ADRs when stable decisions emerge (observability contract, backup/DR, retention lifecycle, threat model, compatibility policy).</li>
           <li><strong>Governance:</strong> update/supersede ADRs with architectural changes; periodic drift audits; keep volatile details in API/README/code.</li>

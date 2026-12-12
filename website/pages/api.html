@@ -40,6 +40,8 @@
           <ul>
             <li><a href="#conventions">Conventions</a></li>
             <li><a href="#auth">Authentication</a></li>
+            <li><a href="#tokens">API tokens</a></li>
+            <li><a href="#namespaces">Namespaces</a></li>
             <li><a href="#secrets">Secrets</a></li>
             <li><a href="#generate">Generate &amp; rotate</a></li>
             <li><a href="#users">Users &amp; grants</a></li>
@@ -56,7 +58,7 @@
             <div class="kv">
               <div>Base URL</div><div>Configured by operator (<code>COFFER_LISTEN</code>, default <code>:8080</code>)</div>
               <div>Content type</div><div><code>Content-Type: application/json</code> for request bodies; responses are JSON</div>
-              <div>Auth</div><div><code>Authorization: Bearer &lt;token&gt;</code> for protected endpoints (token from login; TTL <code>COFFER_TOKEN_TTL</code>, default 12h)</div>
+              <div>Auth</div><div><code>Authorization: Bearer &lt;token&gt;</code> — either a login <strong>session</strong> token (TTL <code>COFFER_TOKEN_TTL</code>, default 12h) or a named <strong>API token</strong> scoped to one namespace + mode, optionally never expiring (see <a href="#tokens">API tokens</a>)</div>
               <div>Request ID</div><div>Every response includes <code>X-Request-ID</code>; caller may supply a safe value (1–64 chars of <code>[A-Za-z0-9._-]</code>)</div>
               <div>Timestamps</div><div>RFC 3339 UTC (e.g. <code>2026-10-04T18:50:00Z</code>)</div>
               <div>CORS</div><div>Not implemented (server-to-server / CLI usage)</div>
@@ -103,7 +105,7 @@
 
             <div class="endpoint">
               <h3><span class="method get">GET</span><code>/api/v1/auth/me</code></h3>
-              <p>Returns caller identity, role, effective grants, and home namespace (if enabled).</p>
+              <p>Returns caller identity, role, effective grants, home namespace (if enabled), the presented credential's kind/scope (<code>token_kind</code>, <code>token_name</code>, <code>token_namespace</code>), and namespace memberships.</p>
 <pre><code>{
   "id": "...",
   "username": "alice",
@@ -114,6 +116,48 @@
   "home": "/users/alice"
 }</code></pre>
             </div>
+          </section>
+
+          <section id="tokens" class="card section">
+            <h2>API tokens</h2>
+            <p>Named, scoped credentials for services. Only a <strong>session</strong> token may create or revoke one; an API token gets <code>403</code> here and on every administrative route. Effective access is the intersection of the owner's current grants with the token's namespace and mode — evaluated per request, so revoking a grant, disabling the user, or revoking the token cuts it immediately.</p>
+
+            <div class="endpoint">
+              <h3><span class="method post">POST</span><code>/api/v1/auth/tokens</code></h3>
+              <p>Mint a token. <code>name</code> and <code>namespace</code> are required; the scope must be no wider than your own access to <code>/&lt;namespace&gt;</code>.</p>
+<pre><code>// Request
+{ "name": "ci-deploy", "namespace": "prod", "can_read": true, "can_write": false, "ttl_seconds": 2592000 }
+
+// 201 Created — the raw value is shown ONCE; only its SHA-256 hash is stored
+{ "token": "…", "name": "ci-deploy", "kind": "api", "namespace": "prod",
+  "can_read": true, "can_write": false, "never_expires": false, "expires_at": "…" }</code></pre>
+              <ul class="list-tight">
+                <li><code>ttl_seconds</code> omitted/null = <strong>never expires</strong> (the default); zero is a <code>400</code>. Finite lifetimes are refused above <code>COFFER_TOKEN_MAX_TTL</code> when set; forever tokens are refused when <code>COFFER_ALLOW_NEVER_TOKENS=false</code>.</li>
+                <li>Duplicate live name for the caller → <code>409</code>. Write implies read.</li>
+                <li>CLI: <code>keyring tokens create --name ci --namespace prod --mode read --ttl 720h</code> (also <code>30d</code>, <code>52w</code>, <code>1y</code>…).</li>
+              </ul>
+            </div>
+
+            <div class="endpoint">
+              <h3><span class="method get">GET</span><code>/api/v1/auth/tokens</code></h3>
+              <p>Your tokens (optional <code>?namespace=</code> filter). No values or hashes exist to return. <span class="method get">GET</span> <code>/api/v1/auth/tokens/{id-or-name}</code> shows one.</p>
+            </div>
+
+            <div class="endpoint">
+              <h3><span class="method del">DELETE</span><code>/api/v1/auth/tokens/{id-or-name}</code></h3>
+              <p>Revoke by id or name. Idempotent. Audit: <code>token.create</code> / <code>token.revoke</code>.</p>
+            </div>
+          </section>
+
+          <section id="namespaces" class="card section">
+            <h2>Namespaces</h2>
+            <p>A namespace is the <strong>first path segment</strong> registered server-side (<code>/prod/…</code> → <code>prod</code>). Flat names, <code>users</code> reserved. There are no namespace-scoped secret routes — the namespace is in the path, keeping envelope AAD and every existing route unchanged.</p>
+            <ul class="list-tight">
+              <li><strong>Membership ceiling:</strong> a registered namespace requires membership (after the grant check passes); <code>reader</code> members cannot write; a disabled namespace refuses. Unregistered segments keep grant-only legacy behaviour and crystallise on first write.</li>
+              <li>Create/delete are global-admin (<code>POST</code>/<code>DELETE /api/v1/namespaces</code>); <code>PATCH</code> (description/disabled) and member management are namespace-admin or global admin.</li>
+              <li>Deleting a non-empty namespace needs <code>?purge=true</code> (also deletes its secrets/versions), else <code>409</code>. Removing the last namespace admin is <code>409</code>.</li>
+              <li>CLI working namespace: <code>keyring namespace use prod</code>, then relative paths (<code>keyring get db/password</code>) resolve under <code>/prod/</code>. Disable enforcement rollback: <code>COFFER_NAMESPACES=false</code>.</li>
+            </ul>
           </section>
 
           <section id="secrets" class="card section">
@@ -232,7 +276,8 @@
             <h2>Audit</h2>
             <p>Audit records capture who did what to which path and when, including denied attempts and distinctions such as generate/rotate where applicable. Secret values and tokens are never stored in audit logs.</p>
             <ul class="list-tight">
-              <li>Common filters: actor, path/prefix-related context, denied-only, limits/follow patterns via CLI.</li>
+              <li>Server-side filters: <code>actor</code>, <code>action</code>, <code>outcome</code> (<code>allow</code>/<code>deny</code>), <code>path</code> (segment prefix), <code>since</code>/<code>until</code> (RFC 3339), <code>before</code> (id cursor), <code>limit</code> — CLI: <code>keyring audit --action token.create --denied --path /prod</code>.</li>
+              <li>Actions include <code>token.create</code>/<code>token.revoke</code> and <code>namespace.*</code> alongside <code>secret.*</code> and <code>user.*</code>.</li>
               <li>Use audit to answer: access history, mutation history, and whether a generated value was disclosed.</li>
             </ul>
           </section>
@@ -249,7 +294,7 @@
             </div>
             <div class="endpoint">
               <h3><span class="method get">GET</span><code>/metrics</code></h3>
-              <p>Prometheus metrics endpoint. Access requires an admin session or configured <code>COFFER_METRICS_TOKEN</code> (server policy-dependent).</p>
+              <p>Prometheus metrics endpoint. Access requires an admin session or configured <code>COFFER_METRICS_TOKEN</code> (server policy-dependent). Includes <code>coffer_tokens_never_expiring</code> — the live count of forever tokens.</p>
             </div>
             <div class="endpoint">
               <h3><span class="method get">GET</span><code>/docs</code></h3>
@@ -268,7 +313,7 @@
                 <tr><td><code>401</code></td><td>Unauthenticated / invalid credentials</td><td>Login failures use uniform message; protected routes require valid bearer token</td></tr>
                 <tr><td><code>403</code></td><td>Forbidden / disabled account</td><td>Authorization denial or disabled user (context-specific)</td></tr>
                 <tr><td><code>404</code></td><td>Not found</td><td>Secret path does not exist (where applicable)</td></tr>
-                <tr><td><code>409</code></td><td>Conflict</td><td>Generate/overwrite/existence conflicts per endpoint semantics</td></tr>
+                <tr><td><code>409</code></td><td>Conflict</td><td>Generate/overwrite conflicts, duplicate username/token-name/namespace, deleting a non-empty namespace, last-admin guards</td></tr>
                 <tr><td><code>429</code></td><td>Rate limited</td><td>Login throttling; includes <code>Retry-After</code></td></tr>
                 <tr><td><code>5xx</code></td><td>Server/dependency error</td><td>Unexpected failures or unavailable dependencies</td></tr>
               </tbody>
@@ -306,7 +351,18 @@ curl -sS "$COFFER_SERVER/api/v1/secrets/services/api/db/password?versions=5" \
 
 # Logout
 curl -sS -X POST "$COFFER_SERVER/api/v1/auth/logout" \
-  -H "Authorization: Bearer $TOKEN"</code></pre>
+  -H "Authorization: Bearer $TOKEN"
+
+# Mint a scoped API token (session token required; value shown once) —
+# omit ttl_seconds for a token that never expires
+curl -sS -X POST "$COFFER_SERVER/api/v1/auth/tokens" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"ci-deploy","namespace":"prod","can_read":true,"ttl_seconds":2592000}'
+
+# Register a namespace (global admin)
+curl -sS -X POST "$COFFER_SERVER/api/v1/namespaces" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"prod","description":"production"}'</code></pre>
             <p class="small muted">For generate, user/grant, and audit endpoint payload details, consult <a href="https://github.com/rahulkj/coffer/blob/main/API.md" target="_blank" rel="noopener">API.md</a> and <code>keyring</code> command behavior for your version.</p>
           </section>
         </div>

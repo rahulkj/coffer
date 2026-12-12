@@ -107,7 +107,15 @@ enforces.
 | `VM_PLATFORM`        | `vm`                       | `deploy` — host prefix         |
 | `PI_PLATFORM`        | `pi`                       | `deploy` — host prefix for pi  |
 | `DB_DRIVER`          | `pg`                       | `deploy`                       |
-| `COFFER_TOKEN_TTL`   | `12h`                      | `deploy`                       |
+| `COFFER_TOKEN_TTL`   | `12h`                      | `deploy` (login **session** tokens only) |
+
+Token policy beyond the session TTL is **not** workflow-substituted — the
+server defaults apply unless set in the manifest's ConfigMap:
+`COFFER_ALLOW_NEVER_TOKENS` (default `true`; `false` refuses
+never-expiring API tokens), `COFFER_TOKEN_MAX_TTL` (no cap by default),
+and `COFFER_NAMESPACES` (default `true`; `false` disables namespace
+membership enforcement). See the commented entries in
+`k8s/deployment.yaml`.
 
 ### Secrets (`gh secret set`)
 

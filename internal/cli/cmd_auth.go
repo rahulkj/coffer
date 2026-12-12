@@ -22,6 +22,17 @@ type sessionUser struct {
 	Disabled bool    `json:"disabled"`
 	Grants   []grant `json:"grants"`
 	Home     string  `json:"home,omitempty"`
+	// The credential this session was reached with. A named API token is
+	// confined to its namespace and mode and cannot mint tokens — whoami
+	// saying so is how a person in CI discovers why a 403 happened.
+	TokenKind      string `json:"token_kind,omitempty"`
+	TokenName      string `json:"token_name,omitempty"`
+	TokenNamespace string `json:"token_namespace,omitempty"`
+	TokenCanWrite  bool   `json:"token_can_write,omitempty"`
+	Namespaces     []struct {
+		Namespace string `json:"namespace"`
+		Role      string `json:"role"`
+	} `json:"namespaces,omitempty"`
 }
 
 type grant struct {
@@ -150,6 +161,10 @@ func cmdLogin(fs *flag.FlagSet, args []string) error {
 	cfg.Username = resp.User.Username
 	cfg.UserID = resp.User.ID
 	cfg.Role = resp.User.Role
+	cfg.TokenKind = resp.User.TokenKind
+	if cfg.TokenKind == "" {
+		cfg.TokenKind = "session"
+	}
 	cfg.ExpiresAt = resp.ExpiresAt.Format(time.RFC3339)
 	if err := saveConfig(cfg); err != nil {
 		// A token we cannot store is a login that did not happen, so the
@@ -339,7 +354,7 @@ func emitSession(me sessionUser, cfg Config) error {
 
 	// Every line pads to the widest label in the block, so the values form
 	// one column and the block reads as a report rather than a list.
-	w := labelWidth("user", "role", "home", "server", "session expires", "state")
+	w := labelWidth("user", "role", "home", "server", "session expires", "state", "namespace", "token")
 	labeled(w, "user", bold(me.Username))
 	role := me.Role
 	if role == "admin" {
@@ -350,7 +365,18 @@ func emitSession(me sessionUser, cfg Config) error {
 		labeled(w, "home", me.Home)
 	}
 	labeled(w, "server", cfg.Server)
-	if cfg.ExpiresAt != "" {
+	if cfg.Namespace != "" {
+		labeled(w, "namespace", bold(cfg.Namespace))
+	}
+	if me.TokenKind == "api" {
+		scope := "namespace " + me.TokenNamespace
+		if me.TokenCanWrite {
+			scope += ", read/write"
+		} else {
+			scope += ", read-only"
+		}
+		labeled(w, "token", fmt.Sprintf("%s (%s) — cannot mint tokens or administer", bold(me.TokenName), scope))
+	} else if cfg.ExpiresAt != "" {
 		labeled(w, "session expires", utcStamp(cfg.ExpiresAt))
 	}
 	if me.Disabled {

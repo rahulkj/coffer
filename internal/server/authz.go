@@ -15,6 +15,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"strings"
 
@@ -240,6 +241,243 @@ func (s *Server) effectiveGrants(u *store.User, explicit []store.Grant) []store.
 	return out
 }
 
+// tokenGate applies a presented API token's own scope, before grants.
+//
+// It runs even for administrators: an admin's session token is
+// unrestricted, but an admin's *API* token is a service credential scoped
+// to one namespace and one mode, and the admin bypass in authorize must
+// not widen it. Session tokens (and any token from before kinds existed)
+// have no scope to apply.
+//
+// The check is an intersection, not a replacement: passing here only
+// reaches the grant check, which still decides by prefix.
+func (s *Server) tokenGate(ctx context.Context, action Action, path string) Access {
+	tok := tokenFrom(ctx)
+	if !tok.IsAPI() {
+		return Access{Allowed: true}
+	}
+	if tok.Namespace != "" {
+		if ns := paths.NamespaceOf(path); ns != tok.Namespace {
+			return Access{Allowed: false, Reason: "token \"" + tok.Name + "\" is scoped to namespace \"" + tok.Namespace +
+				"\" and cannot " + string(action) + " " + path + " (namespace \"" + ns + "\")"}
+		}
+	}
+	if action != ActionRead && !tok.CanWrite {
+		return Access{Allowed: false, Reason: "token \"" + tok.Name +
+			"\" is read-only and cannot " + string(action) + " " + path}
+	}
+	return Access{Allowed: true}
+}
+
+// namespaceGate applies namespace membership, the ceiling a grant lives
+// inside.
+//
+// Rules, in order:
+//   - namespaces disabled by config: no gate.
+//   - global admins bypass (the token gate has already had its say).
+//   - the caller's own personal home: no gate — the implicit home grant
+//     is the whole of that namespace's policy, and /users is reserved
+//     precisely so no shared namespace can widen it.
+//   - namespace not registered: no gate. Paths written before a namespace
+//     existed keep working on their grants alone, and a store upgraded
+//     without a backfilled row is denied by grants, not by a missing
+//     registry entry. Registration (explicit, backfilled, or on first
+//     write) is what turns the gate on for that subtree.
+//   - registered and disabled: denied for everyone non-admin.
+//   - registered: the caller must be a member; a reader member may not
+//     write or delete even with a write grant. The grant check afterwards
+//     still decides the prefix, so membership alone opens nothing.
+func (s *Server) namespaceGate(ctx context.Context, user *store.User, action Action, path string) Access {
+	if s.cfg.DisableNamespaces || user == nil || user.Role == store.RoleAdmin {
+		return Access{Allowed: true}
+	}
+	if home := s.homeFor(user); home != "" && paths.Match(path, home) {
+		return Access{Allowed: true}
+	}
+	nsName := paths.NamespaceOf(path)
+	if nsName == "" || nsName == "users" {
+		return Access{Allowed: true}
+	}
+	notMember := Access{Allowed: false, Reason: "user " + user.Username +
+		" is not a member of namespace \"" + nsName + "\" — ask an administrator to add them (`keyring namespaces members add " +
+		nsName + " " + user.Username + "`)"}
+	readerDeny := Access{Allowed: false, Reason: "user " + user.Username + " is a reader in namespace \"" + nsName +
+		"\" and cannot " + string(action) + " " + path + " — membership role would need to be writer or admin"}
+	disabledDeny := Access{Allowed: false, Reason: "namespace \"" + nsName + "\" is disabled"}
+	lookupErr := Access{Allowed: false, Reason: "could not check namespace membership for " + path}
+
+	// Fast path: the auth middleware loaded this user's memberships (with
+	// each namespace's disabled flag) in one query for the request. A
+	// member is answered entirely from context — the common case under
+	// load, and the reason a listing that checks every row does not cost
+	// two queries per row. Only a non-member needs the existence lookup
+	// below, to tell "legacy unregistered subtree" from "registered, and
+	// you are not in it".
+	if memberships, loaded := membershipsFrom(ctx); loaded {
+		member, isMember := memberships[nsName]
+		if isMember {
+			if member.Disabled {
+				return disabledDeny
+			}
+			if member.Role == store.NamespaceRoleReader && action != ActionRead {
+				return readerDeny
+			}
+			return Access{Allowed: true}
+		}
+		ns, err := s.store.GetNamespace(ctx, nsName)
+		if err != nil {
+			if isNotFoundErr(err) {
+				return Access{Allowed: true}
+			}
+			s.log.Error("namespace lookup failed", "err", err, "namespace", nsName)
+			return lookupErr
+		}
+		if ns.Disabled {
+			return disabledDeny
+		}
+		return notMember
+	}
+
+	// Fallback (no middleware-loaded memberships): the two lookups this
+	// gate started with, kept for direct handler use in tests.
+	ns, err := s.store.GetNamespace(ctx, nsName)
+	if err != nil {
+		if isNotFoundErr(err) {
+			return Access{Allowed: true}
+		}
+		s.log.Error("namespace lookup failed", "err", err, "namespace", nsName)
+		return lookupErr
+	}
+	if ns.Disabled {
+		return disabledDeny
+	}
+	member, err := s.store.MemberFor(ctx, nsName, user.ID)
+	if err != nil {
+		if isNotFoundErr(err) {
+			return notMember
+		}
+		s.log.Error("namespace member lookup failed", "err", err, "namespace", nsName)
+		return lookupErr
+	}
+	if member.Role == store.NamespaceRoleReader && action != ActionRead {
+		return readerDeny
+	}
+	return Access{Allowed: true}
+}
+
+func isNotFoundErr(err error) bool { return errors.Is(err, store.ErrNotFound) }
+
+// ensureNamespaceForWrite registers a path's namespace on first write, with
+// the writer as a writer (or admin, for a global admin) member.
+//
+// This is what keeps the grant-first workflow working: an administrator
+// who grants /team_a and a user who writes /team_a/x should not have to
+// create the namespace first for the write to succeed — the namespace
+// crystallises around access that already exists, and from then on the
+// membership gate applies to it. Reads never create: a read of an
+// unregistered namespace is decided by grants alone, and creating rows as
+// a side effect of a GET would be a surprise in the audit log.
+func (s *Server) ensureNamespaceForWrite(ctx context.Context, user *store.User, path string) {
+	if s.cfg.DisableNamespaces || user == nil {
+		return
+	}
+	name := paths.NamespaceOf(path)
+	if name == "" || name == "users" {
+		return
+	}
+	if _, err := s.store.GetNamespace(ctx, name); err == nil {
+		return
+	}
+	if err := s.store.CreateNamespace(ctx, &store.Namespace{Name: name, CreatedBy: user.Username}); err != nil {
+		if isConflictErr(err) {
+			return
+		}
+		s.log.Error("register namespace on write failed", "err", err, "namespace", name)
+		return
+	}
+	role := store.NamespaceRoleWriter
+	if user.Role == store.RoleAdmin {
+		role = store.NamespaceRoleAdmin
+	}
+	if err := s.store.UpsertMember(ctx, name, user.ID, role); err != nil {
+		s.log.Error("add writer to new namespace failed", "err", err, "namespace", name)
+	}
+	// Anyone who already held a grant under this namespace (granted before
+	// it crystallised, or before namespaces existed) is a member too —
+	// otherwise registering the namespace would lock out access the
+	// grants say should exist, which is a breaking change disguised as a
+	// security feature.
+	s.syncGrantsForNamespace(ctx, name)
+}
+
+func isConflictErr(err error) bool { return errors.Is(err, store.ErrConflict) }
+
+// syncGrantsForNamespace derives memberships from every user's grants
+// under one namespace. Called when a namespace first appears (created
+// explicitly, or crystallised by a write): the grants predate it, and the
+// memberships must reflect them or registration itself becomes an outage.
+// UpsertMember never downgrades an admin, so re-running is safe.
+func (s *Server) syncGrantsForNamespace(ctx context.Context, name string) {
+	grants, err := s.store.AllGrants(ctx)
+	if err != nil {
+		s.log.Error("sync namespace memberships from grants failed", "err", err, "namespace", name)
+		return
+	}
+	roles := map[string]string{}
+	for _, g := range grants {
+		if paths.NamespaceOf(g.Prefix) != name {
+			continue
+		}
+		if g.CanWrite {
+			roles[g.UserID] = store.NamespaceRoleWriter
+		} else if _, ok := roles[g.UserID]; !ok {
+			roles[g.UserID] = store.NamespaceRoleReader
+		}
+	}
+	for userID, role := range roles {
+		if err := s.store.UpsertMember(ctx, name, userID, role); err != nil {
+			s.log.Error("sync namespace membership failed", "err", err, "namespace", name)
+		}
+	}
+}
+
+// syncMemberships derives namespace memberships from a user's grants: any
+// namespace a grant touches makes the user a member (writer if any grant
+// there can write). Called when grants are created or replaced, so the
+// long-standing grant-first workflow populates the registry without a
+// second step. It only ever adds or widens — removing a grant does not
+// remove membership, because cutting the grant already cuts the access,
+// and a membership removed here in error took a reboot to notice.
+func (s *Server) syncMemberships(ctx context.Context, target *store.User, grants []store.Grant) error {
+	roles := map[string]string{}
+	for _, g := range grants {
+		ns := paths.NamespaceOf(g.Prefix)
+		if ns == "" || ns == "users" || g.Prefix == "/" {
+			continue
+		}
+		if g.CanWrite {
+			roles[ns] = store.NamespaceRoleWriter
+		} else if _, ok := roles[ns]; !ok {
+			roles[ns] = store.NamespaceRoleReader
+		}
+	}
+	for name, role := range roles {
+		if _, err := s.store.GetNamespace(ctx, name); err != nil {
+			if isNotFoundErr(err) {
+				if err := s.store.CreateNamespace(ctx, &store.Namespace{Name: name, CreatedBy: target.Username}); err != nil && !isConflictErr(err) {
+					return err
+				}
+			} else {
+				return err
+			}
+		}
+		if err := s.store.UpsertMember(ctx, name, target.ID, role); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // listTargets returns the prefixes a listing should query.
 //
 // For a non-admin each readable grant is intersected with the requested
@@ -319,6 +557,8 @@ const (
 	ctxTokenIDKey
 	ctxRequestIDKey
 	ctxRequestInfoKey
+	ctxTokenKey
+	ctxMembershipsKey
 )
 
 // userFrom extracts the authenticated user, or nil.
@@ -338,6 +578,26 @@ func grantsFrom(ctx context.Context) []store.Grant {
 func tokenIDFrom(ctx context.Context) string {
 	id, _ := ctx.Value(ctxTokenIDKey).(string)
 	return id
+}
+
+// membershipsFrom extracts the membership map the auth middleware loaded
+// for this request (namespace name → membership). The bool reports
+// whether the map was loaded at all: an empty-but-loaded map means "the
+// user belongs nowhere", which the gate answers from context, while an
+// absent map (a handler reached without the middleware) falls back to
+// store lookups.
+func membershipsFrom(ctx context.Context) (map[string]store.NamespaceMember, bool) {
+	m, ok := ctx.Value(ctxMembershipsKey).(map[string]store.NamespaceMember)
+	return m, ok && m != nil
+}
+
+// tokenFrom extracts the full presented token record — its kind, scope and
+// expiry are authorization inputs, not just its identity. Nil outside the
+// auth middleware (health probes, tests calling handlers directly), which
+// every consumer treats as "no token constraints".
+func tokenFrom(ctx context.Context) *store.Token {
+	t, _ := ctx.Value(ctxTokenKey).(*store.Token)
+	return t
 }
 
 // requestIDFrom returns the correlation id assigned by requestID.

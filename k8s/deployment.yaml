@@ -26,7 +26,8 @@
 #   DOMAIN_NAME     base domain; the server answers on
 #                   SITE_NAME.PLATFORM.DOMAIN_NAME
 #   DB_DRIVER       pg in production (sqlite is local-dev only)
-#   COFFER_TOKEN_TTL   how long a bearer token lives
+#   COFFER_TOKEN_TTL   how long a login SESSION token lives (named API
+#                      tokens carry their own optional TTL instead)
 #   DATABASE_URL, COFFER_MASTER_KEY, COFFER_OLD_KEYS, COFFER_ADMIN_PASSWORD
 #                   -> the Secret below
 #
@@ -84,11 +85,20 @@ data:
   COFFER_DB_DRIVER: "$DB_DRIVER"
 
   # Every replica opens its own pool, so the connection count against
-  # Postgres is replicas x COFFER_DB_MAX_OPEN_CONNS. The defaults are 10/5;
-  # they are stated here so scaling out is a deliberate change to this number
-  # (or to Postgres max_connections) rather than an invisible multiplication.
+  # Postgres is replicas x COFFER_DB_MAX_OPEN_CONNS — plus headroom for
+  # admin sessions, migrations, and other clients. Stock Postgres allows
+  # 100; at the default 2 replicas x 10 there is ample room, and raising
+  # either number is safe until that product approaches max_connections
+  # (then raise max_connections, or put PgBouncer in front in transaction
+  # pooling mode). The defaults are stated here so scaling out is a
+  # deliberate change rather than an invisible multiplication.
   COFFER_DB_MAX_OPEN_CONNS: "10"
   COFFER_DB_MAX_IDLE_CONNS: "5"
+  # Recycle pooled connections on a 30m lifetime (behind a load balancer
+  # or Postgres restart a pooled connection can silently go dead), and
+  # close idle ones after 5m so a scaled-down pool gives connections back.
+  COFFER_DB_CONN_MAX_LIFETIME: "30m"
+  COFFER_DB_CONN_MAX_IDLE_TIME: "5m"
 
   # Info, not debug. Every secret access is already recorded in the audit
   # table with actor, path and outcome, so request-level logging adds volume
@@ -120,12 +130,20 @@ data:
   # means editing both. The bytes themselves are in the Secret.
   COFFER_ACTIVE_KEY_ID: "k1"
 
-  # A bearer token is a credential for as long as it lives, and this server
-  # has no revocation-by-default posture — 12h bounds the damage from one
-  # that leaks, while staying long enough that a working day needs a single
-  # login. Shorten it for a higher-threat deployment; every `keyring`
-  # command re-authenticates transparently when it expires.
+  # A session token is a credential for as long as it lives — 12h bounds
+  # the damage from one that leaks, while staying long enough that a
+  # working day needs a single login. Shorten it for a higher-threat
+  # deployment. Named API tokens (keyring tokens create) are separate:
+  # they are namespace-scoped and individually revocable, and carry their
+  # own optional TTL, so automation never needs a long session TTL.
   COFFER_TOKEN_TTL: "$COFFER_TOKEN_TTL"
+
+  # API-token policy (optional; defaults shown in comments). Uncomment to
+  # refuse never-expiring API tokens, cap finite lifetimes, or turn off
+  # namespace membership enforcement (the rollback for ADR 0012).
+  # COFFER_ALLOW_NEVER_TOKENS: "false"
+  # COFFER_TOKEN_MAX_TTL: "8760h"
+  # COFFER_NAMESPACES: "false"
 
 ---
 apiVersion: v1

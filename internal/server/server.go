@@ -56,6 +56,20 @@ type Config struct {
 	// DisablePersonalNamespace turns off the automatic read/write grant on
 	// /users/<username> that every non-admin otherwise receives.
 	DisablePersonalNamespace bool
+	// DisableNamespaces turns off namespace membership enforcement. The
+	// namespace still exists as the first path segment and the CLI still
+	// scopes to it; what is switched off is the server refusing a
+	// non-member. This is the rollback for the membership gate, not a
+	// second way to spell the old behaviour — grants still decide.
+	DisableNamespaces bool
+	// DisableNeverTokens refuses API tokens with no expiry. The default
+	// (false) allows them, per the operator's choice that a DB-backed,
+	// revocable, namespace-scoped forever token is acceptable for CI;
+	// setting it makes "forever" a 400 the operator has opted into
+	// refusing. Login sessions are never affected either way.
+	DisableNeverTokens bool
+	// TokenMaxTTL caps a finite API token lifetime. Zero is no cap.
+	TokenMaxTTL time.Duration
 }
 
 // Server is the HTTP API.
@@ -95,6 +109,9 @@ func New(cfg Config, st *store.Store, ring *crypto.Ring, log *slog.Logger) *Serv
 		loginLimiter:   newLoginLimiter(cfg.LoginAttemptsPerMinute, time.Minute),
 		tokenToucher:   newTokenToucher(time.Minute),
 	}
+	if n, err := st.CountNeverExpiringTokens(context.Background()); err == nil {
+		s.metrics.SetNeverExpiringTokens(n)
+	}
 
 	// Unauthenticated: health and login. Everything else goes through s.auth.
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
@@ -111,6 +128,27 @@ func New(cfg Config, st *store.Store, ring *crypto.Ring, log *slog.Logger) *Serv
 	// once per request and stored on the context.
 	s.mux.Handle("POST /api/v1/auth/logout", s.auth(s.handleLogout))
 	s.mux.Handle("GET /api/v1/auth/me", s.auth(s.handleMe))
+
+	// Named API tokens. Creation and revocation require a session token
+	// (enforced in the handlers, which can see the presented token's
+	// kind); listing one's own is allowed with any token.
+	s.mux.Handle("POST /api/v1/auth/tokens", s.auth(s.handleCreateToken))
+	s.mux.Handle("GET /api/v1/auth/tokens", s.auth(s.handleListTokens))
+	s.mux.Handle("GET /api/v1/auth/tokens/{id}", s.auth(s.handleGetToken))
+	s.mux.Handle("DELETE /api/v1/auth/tokens/{id}", s.auth(s.handleRevokeToken))
+
+	// Namespaces: the first-segment tenants. Registration and deletion are
+	// global-admin; membership management is namespace-admin. The secret
+	// routes stay where they are — a namespace is in the path, not beside
+	// it, so there is exactly one canonical route per secret.
+	s.mux.Handle("GET /api/v1/namespaces", s.auth(s.handleListNamespaces))
+	s.mux.Handle("POST /api/v1/namespaces", s.auth(s.handleCreateNamespace))
+	s.mux.Handle("GET /api/v1/namespaces/{ns}", s.auth(s.handleGetNamespace))
+	s.mux.Handle("PATCH /api/v1/namespaces/{ns}", s.auth(s.handlePatchNamespace))
+	s.mux.Handle("DELETE /api/v1/namespaces/{ns}", s.auth(s.handleDeleteNamespace))
+	s.mux.Handle("GET /api/v1/namespaces/{ns}/members", s.auth(s.handleListMembers))
+	s.mux.Handle("POST /api/v1/namespaces/{ns}/members", s.auth(s.handleAddMember))
+	s.mux.Handle("DELETE /api/v1/namespaces/{ns}/members/{user}", s.auth(s.handleRemoveMember))
 
 	s.mux.Handle("GET /api/v1/secrets", s.auth(s.handleListSecrets))
 	s.mux.Handle("GET /api/v1/secrets/{path...}", s.auth(s.handleGetSecret))
@@ -366,7 +404,7 @@ func (s *Server) auth(next http.HandlerFunc) http.Handler {
 			writeError(w, http.StatusUnauthorized, "token has been revoked — run `keyring login`")
 			return
 		}
-		if time.Now().After(tok.ExpiresAt) {
+		if !tok.NeverExpires && time.Now().After(tok.ExpiresAt) {
 			writeError(w, http.StatusUnauthorized, "token has expired — run `keyring login`")
 			return
 		}
@@ -392,6 +430,23 @@ func (s *Server) auth(next http.HandlerFunc) http.Handler {
 		ctx = context.WithValue(ctx, ctxUserKey, user)
 		ctx = context.WithValue(ctx, ctxGrantsKey, grants)
 		ctx = context.WithValue(ctx, ctxTokenIDKey, tok.ID)
+		ctx = context.WithValue(ctx, ctxTokenKey, tok)
+		// One memberships query per request (non-admins only; the gate
+		// skips admins anyway) so namespaceGate answers from context
+		// instead of querying per secret checked — a listing checks every
+		// row. A failure here is not fatal: the gate falls back to its
+		// per-check lookups.
+		if !s.cfg.DisableNamespaces && user.Role != store.RoleAdmin {
+			if memberships, err := s.store.MembershipsForUser(ctx, user.ID); err == nil {
+				byNamespace := make(map[string]store.NamespaceMember, len(memberships))
+				for _, m := range memberships {
+					byNamespace[m.Namespace] = m
+				}
+				ctx = context.WithValue(ctx, ctxMembershipsKey, byNamespace)
+			} else {
+				s.log.Error("load namespace memberships failed", "err", err)
+			}
+		}
 		next(w, r.WithContext(ctx))
 	})
 }
@@ -576,6 +631,15 @@ func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) (store.Use
 	u := userFrom(r.Context())
 	if u == nil || u.Role != store.RoleAdmin {
 		writeError(w, http.StatusForbidden, "admin role required")
+		return store.User{}, false
+	}
+	// An API token is a service credential. Even an administrator's API
+	// token may not manage users, grants, namespaces or tokens: a leaked
+	// CI token must not become a persistence mechanism, and the fix
+	// (log in with a password) is cheap for the human it happens to.
+	if tok := tokenFrom(r.Context()); tok.IsAPI() {
+		writeError(w, http.StatusForbidden,
+			"a named API token cannot administer Coffer — authenticate with a password session (`keyring login`) for this")
 		return store.User{}, false
 	}
 	return *u, true

@@ -63,6 +63,7 @@ type Metrics struct {
 	auditFailures atomic.Uint64
 	inFlight      atomic.Int64
 	dbReady       atomic.Int64
+	neverTokens   atomic.Int64
 }
 
 // New returns a registry scoped to one server process.
@@ -116,6 +117,13 @@ func (m *Metrics) SecretOperation(op, outcome string) {
 // a non-zero value means the log has a gap.
 func (m *Metrics) AuditAppendFailed() { m.auditFailures.Add(1) }
 
+// SetNeverExpiringTokens records how many live tokens never expire. A
+// non-zero value is a deliberate operator choice (the create path allows
+// it), and the gauge is what makes that choice auditable from outside:
+// a pile of forever credentials accumulating unnoticed is the failure
+// this exists to catch.
+func (m *Metrics) SetNeverExpiringTokens(n int) { m.neverTokens.Store(int64(n)) }
+
 // SetDatabaseReady is updated by the readiness probe.
 func (m *Metrics) SetDatabaseReady(ok bool) {
 	if ok {
@@ -162,6 +170,12 @@ func (m *Metrics) WritePrometheus(w io.Writer) error {
 		"# HELP coffer_audit_append_failures_total Audit writes that failed to append.\n"+
 			"# TYPE coffer_audit_append_failures_total counter\n"+
 			"coffer_audit_append_failures_total %d\n", m.auditFailures.Load()); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(w,
+		"# HELP coffer_tokens_never_expiring Live tokens with no expiry.\n"+
+			"# TYPE coffer_tokens_never_expiring gauge\n"+
+			"coffer_tokens_never_expiring %d\n", m.neverTokens.Load()); err != nil {
 		return err
 	}
 	if _, err := fmt.Fprintf(w,

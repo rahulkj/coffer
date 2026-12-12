@@ -234,7 +234,7 @@ printf 'hunter2-but-longer' | ./bin/keyring set services/api/db/password
 ```
 
 Run `make smoke` instead and it does all of that for you, against the built
-binaries, and exits non-zero if any of 90 assertions disagrees.
+binaries, and exits non-zero if any assertion disagrees.
 
 ---
 
@@ -331,17 +331,22 @@ Sessions:
   whoami     who am I, and what am I granted
   status     server health and this client's configuration
   metrics    print the server's Prometheus metrics
+  tokens     create and manage named API tokens for this account
   keygen     generate a master encryption key
   passgen    generate a password or a token
   certgen    generate a self-signed certificate
+  completion print a shell completion script (bash, zsh or fish)
 
 Secrets:
+  namespace  work in a namespace: list, create, use, members
   set        save a secret at a path
   get        fetch a secret by path
   rm         delete a secret by path
   ls         list the secrets you can see
   find       print the paths that match
   rotate     replace the value at an existing path
+  restore    write an earlier version back as a new version
+  exec       run a command with secrets in its environment
   export     write every secret you can read to one document
   import     write a document's secrets into the store
 
@@ -509,6 +514,56 @@ keyring certgen --cn api.example.com --ca-path /prod/tls/ca --store /prod/tls/le
 ```
 
 The private key is generated locally and never leaves the machine. Only the resulting PEM bundle is sent to the server. A self-signed cert carries `KeyUsageCertSign`, so `certgen` can also make the CA the others are signed by.
+
+### Namespaces and API tokens
+
+A **namespace** is the first segment of a path, registered server-side as
+a tenant: `/prod/db/password` lives in namespace `prod`. Namespaces are
+flat (one segment; `users` is reserved for personal homes) and add a
+*membership* gate in front of grants — a registered namespace refuses
+non-members, `reader` members cannot write, and a namespace can be
+disabled whole. An unregistered first segment keeps the grant-only
+behaviour, and a namespace crystallises on first write or from existing
+grants, so `users grant alice --grant /prod:read,write` is enough to
+start; `keyring namespace create prod` names a tenant deliberately, with
+the creator as its first administrator.
+
+```sh
+keyring namespace create prod --use     # registers it and makes it current
+keyring namespace use prod              # local only: relative paths resolve under /prod/
+keyring get db/password --raw           # → /prod/db/password
+keyring --namespace stage get db/password --raw
+keyring namespace members add prod alice --role writer
+keyring namespace list
+```
+
+Resolution order is `--namespace` (before the sub-command) >
+`COFFER_NAMESPACE` > the stored current namespace > legacy
+root-relative. Absolute paths are never rewritten. `namespace use none`
+clears it, `use -` goes back. Disable the server gate with
+`COFFER_NAMESPACES=false`.
+
+A **named API token** is the credential a service runs on. It
+authenticates as its creator, confined to one namespace and a mode, and
+it can never administer anything or mint further tokens:
+
+```sh
+keyring tokens create --name ci-deploy --namespace prod --mode read --ttl 720h
+keyring tokens create --name ci-deploy --namespace prod      # default: read, never expires
+keyring tokens create --name ci --namespace prod --ttl 1y    # 24h, 7d, 52w, 1y, 5y… or never/unlimited
+keyring tokens list --never
+keyring tokens revoke ci-deploy
+COFFER_TOKEN=<value> keyring get db/password --raw
+```
+
+The value is shown **once** (stdout, like `get --raw`; `--out` writes it
+0600 instead). Only its hash is stored. Login sessions are unchanged —
+they still live for `COFFER_TOKEN_TTL` — because a laptop session token
+that never expires would quietly defeat the password. Operators who
+disagree with forever tokens can refuse them
+(`COFFER_ALLOW_NEVER_TOKENS=false`) or cap finite ones
+(`COFFER_TOKEN_MAX_TTL=8760h`); `keyring tokens list --never` and the
+`coffer_tokens_never_expiring` metric keep the ones that exist visible.
 
 ### Backup and restore: `export` and `import`
 
@@ -712,6 +767,7 @@ did before.
 |---|---|
 | `COFFER_SERVER` | server URL (overrides the config file) |
 | `COFFER_TOKEN` | bearer token, instead of logging in |
+| `COFFER_NAMESPACE` | namespace for relative paths (overrides the stored current one) |
 | `COFFER_METRICS_TOKEN` | scrape token for `keyring metrics`, instead of a session |
 | `COFFER_USERNAME` / `COFFER_PASSWORD` | for `login`, skipping the prompt |
 | `COFFER_CONFIG` | config file path |
@@ -780,12 +836,17 @@ cofferd -version        print version
 | `COFFER_DB_DRIVER` | `sqlite` | `postgres` or `sqlite` |
 | `DATABASE_URL` | — | required when the driver is `postgres` |
 | `COFFER_DB_MAX_OPEN_CONNS` | `10` | Postgres pool ceiling per replica; raise only after checking `max_connections` |
-| `COFFER_DB_MAX_IDLE_CONNS` | `5` | Postgres idle connections per replica |
+| `COFFER_DB_MAX_IDLE_CONNS` | `5` | Postgres idle connections per replica (clamped to max open) |
+| `COFFER_DB_CONN_MAX_LIFETIME` | `30m` | recycle pooled connections after this long (`0` = never) |
+| `COFFER_DB_CONN_MAX_IDLE_TIME` | `5m` | close idle pooled connections after this long (`0` = never) |
 | `COFFER_SQLITE_PATH` | `./coffer.db` | SQLite file path |
 | `COFFER_MASTER_KEY` | — | **required** — base64 of exactly 32 bytes |
 | `COFFER_ACTIVE_KEY_ID` | `k1` | id the active key is stored under |
 | `COFFER_OLD_KEYS` | — | retired keys, `id=base64,id=base64` — decrypt only |
-| `COFFER_TOKEN_TTL` | `12h` | how long a bearer token lives |
+| `COFFER_TOKEN_TTL` | `12h` | how long a login **session** token lives |
+| `COFFER_ALLOW_NEVER_TOKENS` | `true` | `false` refuses API tokens that never expire |
+| `COFFER_TOKEN_MAX_TTL` | — | longest finite API-token lifetime, e.g. `8760h` or `365d` |
+| `COFFER_NAMESPACES` | `true` | `false` turns off namespace membership enforcement |
 | `COFFER_ADMIN_USERNAME` | `admin` | bootstrap admin username |
 | `COFFER_ADMIN_PASSWORD` | generated | used **only** when the users table is empty |
 | `COFFER_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
@@ -798,9 +859,15 @@ cofferd -version        print version
 
 | Path | Purpose |
 |---|---|
-| `POST /api/v1/auth/login` | exchange username + password for a bearer token |
+| `POST /api/v1/auth/login` | exchange username + password for a session token |
 | `POST /api/v1/auth/logout` | revoke the presented token |
-| `GET /api/v1/auth/me` | identity and effective grants |
+| `GET /api/v1/auth/me` | identity, effective grants, token kind/scope, memberships |
+| `POST /api/v1/auth/tokens` | mint a named, namespace-scoped API token (shown once) |
+| `GET /api/v1/auth/tokens[/{id}]` | list/show your tokens (no values exist to show) |
+| `DELETE /api/v1/auth/tokens/{id}` | revoke a token by id or name |
+| `GET/POST /api/v1/namespaces` | list/register namespaces (create is admin) |
+| `GET/PATCH/DELETE /api/v1/namespaces/{ns}` | inspect, disable, or delete a namespace |
+| `GET/POST/DELETE /api/v1/namespaces/{ns}/members[/{user}]` | namespace membership |
 | `GET`, `PUT`, `DELETE /api/v1/secrets/<path>` | read, write, delete |
 | `GET /api/v1/secrets/<path>?versions=N` | the current value and its last `N` versions |
 | `GET /api/v1/secrets?prefix=/&type=database` | list, optionally narrowed to one type |
@@ -943,7 +1010,9 @@ NEW=$(keyring keygen)
 export COFFER_ACTIVE_KEY_ID=k2
 export COFFER_MASTER_KEY="$NEW"
 export COFFER_OLD_KEYS="k1=$OLD"
-# 2. the server rewraps every row under k2 on its next boot / admin call
+# 2. with the server stopped, rewrap every row (live and history) under k2:
+cofferd rekey --dry-run               # count what would move, write nothing
+cofferd rekey                         # resumable: rows already on k2 are skipped
 # 3. once every row reads key_id=k2, drop k1 from COFFER_OLD_KEYS
 ```
 
@@ -971,7 +1040,10 @@ toward the passwords it was meant to prevent. What is enforced instead:
 **Tokens** are random, stored as a **SHA-256 hash** (a bearer token is
 already high-entropy, so a slow KDF would cost time without adding much), and
 **timing-equalized** on comparison — login does not leak, through response
-time, whether a username exists.
+time, whether a username exists. There are two kinds: **session** tokens
+(login, `COFFER_TOKEN_TTL`) and **named API tokens** — namespace-scoped,
+minted only by a session, unable to administer anything, and expiring only
+if given a TTL (see [Namespaces and API tokens](#namespaces-and-api-tokens)).
 
 Other properties:
 
@@ -984,6 +1056,11 @@ Other properties:
   `secret.read`, so "was this ever shown to anybody" is answerable.
   (`keyring rotate` on a certificate is a `PUT` server-side, so it appears as
   `secret.write`: the server cannot tell a rotation from a `set`.)
+* **Token and namespace changes are audited too** — `token.create`,
+  `token.revoke`, `namespace.create/update/delete`,
+  `namespace.member.add/remove` — and audit filters (`--action`, `--path`,
+  `--since`, `--until`, `--denied`) are applied server-side, so a filtered
+  view never silently misses entries outside the newest page.
 * **Export is not a privilege.** It walks the paths your grants already cover.
   There is no endpoint that returns many secrets at once.
 * **Last-enabled-admin guard** — deleting or disabling the final enabled
@@ -1035,9 +1112,15 @@ caller's grants in SQL, never "fetch everything, filter in the UI". Only
 `admin` accounts bypass grants, and user management and the audit log itself
 are admin-only.
 
-If you need stronger isolation (separate databases, separate master keys
-per team, no shared path tree at all), run two `cofferd` instances — one
-instance cannot model that by design.
+On top of grants, a **registered namespace** (see
+[Namespaces and API tokens](#namespaces-and-api-tokens)) adds named
+tenancy over the first path segment: membership is required to touch a
+registered namespace at all, `reader` members cannot write, and a
+namespace can be disabled whole. Grants still decide prefixes inside it.
+
+If you need stronger isolation still (separate databases, separate
+master keys per team, no shared path tree at all), run two `cofferd`
+instances — one instance cannot model that by design.
 
 ---
 
@@ -1077,6 +1160,25 @@ export DATABASE_URL='postgres://coffer:change-me@db-host:5432/coffer?sslmode=req
 an unencrypted connection sends every token and every key-derivation input
 over the network in the clear.
 
+**Connection pools scale per replica.** Every `cofferd` process opens its
+own pool (`COFFER_DB_MAX_OPEN_CONNS`, default 10), so the total against
+Postgres is `replicas × max_open` plus headroom for admin and migration
+sessions. Stock Postgres allows 100 connections: the default 2 replicas ×
+10 leaves ample room, and the boot log prints the per-replica ceiling
+(`database pool … max_open_conns_per_replica`) so the arithmetic is visible
+before the database starts refusing connections. To scale up, raise
+`COFFER_DB_MAX_OPEN_CONNS`/`COFFER_DB_MAX_IDLE_CONNS` (an idle setting
+above the open ceiling is clamped to it, as `database/sql` always did)
+and/or Postgres
+`max_connections` together — connections are created on demand up to the
+ceiling and recycled after `COFFER_DB_CONN_MAX_LIFETIME` (30m), with idle
+ones closed after `COFFER_DB_CONN_MAX_IDLE_TIME` (5m). When
+`replicas × max_open` approaches `max_connections`, put PgBouncer in
+front in transaction-pooling mode instead of raising both — and smoke-test
+that path first, since pooling modes interact with prepared statements.
+SQLite stays single-connection by design (one writer, no pool to scale);
+use Postgres wherever concurrent load matters.
+
 **Schema changes apply themselves.** `cofferd` runs `Migrate` on every boot:
 `CREATE TABLE IF NOT EXISTS` for a fresh database, plus the occasional
 additive `ALTER TABLE` (for example the `type` column) for one that predates a
@@ -1101,7 +1203,7 @@ The image ships both binaries (`/cofferd`, `/keyring`), runs as
 ```sh
 make check     # fmt + vet + test — what CI runs
 make race      # the same tests under the race detector
-make smoke     # boot a server, drive the CLI, 90 assertions
+make smoke     # boot a server, drive the CLI, assert on the results
 make dist VERSION=v1.0.0   # the release tarballs + SHA256SUMS, reproducibly
 make run-sqlite       # no Postgres at all
 make dev-up           # local Postgres via docker compose

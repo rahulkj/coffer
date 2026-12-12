@@ -279,7 +279,10 @@ func cmdExport(fs *flag.FlagSet, args []string) error {
 		}
 		p = fs.Arg(0)
 	}
-	normalized, err := normalizePrefix(p)
+	// No prefix: the current namespace when one is set (exporting a
+	// namespace whole is then one confirming question, naming its count),
+	// else everything readable, as before.
+	normalized, err := resolvePrefixArg(p)
 	if err != nil {
 		return err
 	}

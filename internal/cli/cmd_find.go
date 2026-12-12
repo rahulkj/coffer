@@ -46,10 +46,7 @@ func cmdFind(fs *flag.FlagSet, args []string) error {
 		}
 		p = fs.Arg(0)
 	}
-	if p == "" {
-		p = "/"
-	}
-	normalized, err := normalizePrefix(p)
+	normalized, err := resolvePrefixArg(p)
 	if err != nil {
 		return err
 	}

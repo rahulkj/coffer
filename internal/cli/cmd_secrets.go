@@ -102,7 +102,7 @@ func cmdSet(fs *flag.FlagSet, args []string) error {
 			"--username U --password P | --password P | --generate | stdin]\n" +
 			"       keyring set <path> --type database --url URL --username U --password P")
 	}
-	path, err := normalizeArgPath(fs.Arg(0))
+	path, err := resolveArgPath(fs.Arg(0))
 	if err != nil {
 		return err
 	}
@@ -709,7 +709,7 @@ func cmdGet(fs *flag.FlagSet, args []string) error {
 	if name == "" {
 		name = *key
 	}
-	path, err := normalizeArgPath(fs.Arg(0))
+	path, err := resolveArgPath(fs.Arg(0))
 	if err != nil {
 		return err
 	}
@@ -939,7 +939,7 @@ func cmdRm(fs *flag.FlagSet, args []string) error {
 	if fs.NArg() != 1 {
 		return usagef("usage: keyring rm <path> [--force] [--if-exists]")
 	}
-	path, err := normalizeArgPath(fs.Arg(0))
+	path, err := resolveArgPath(fs.Arg(0))
 	if err != nil {
 		return err
 	}
@@ -1024,13 +1024,13 @@ func cmdLs(fs *flag.FlagSet, args []string) error {
 		}
 		p = fs.Arg(0)
 	}
-	if p == "" {
-		p = "/"
-	}
+	// No prefix at all: the current namespace when one is set, else /.
+	// resolvePrefixArg owns that default so `ls`, `find` and `export`
+	// cannot drift apart on it.
 	// Prefix rules, not secret rules: `ls /` must work, and it cannot with
 	// normalizeArgPath, which treats a trailing slash as "you meant a
 	// secret, not a prefix".
-	normalized, err := normalizePrefix(p)
+	normalized, err := resolvePrefixArg(p)
 	if err != nil {
 		return err
 	}
@@ -1107,6 +1107,66 @@ func noResultsMessage(prefix string) string {
 // ---------------------------------------------------------------------------
 // Shared
 // ---------------------------------------------------------------------------
+
+// currentNamespace is the effective working namespace: the --namespace
+// flag (already folded into COFFER_NAMESPACE by extractGlobals), then the
+// COFFER_NAMESPACE environment variable, then the stored current
+// namespace — loadConfig applies exactly that order, so this is one call.
+// The returned name is validated by the join it feeds; a stored value a
+// hand-edited config made fails there with the path rules, not silently.
+func currentNamespace() string {
+	return loadConfig().Namespace
+}
+
+// resolveArgPath turns a typed secret path into the canonical absolute one.
+//
+// Absolute (leading /) is used as typed, namespace or not. Relative joins
+// the current namespace when one is set, and keeps the legacy
+// root-relative reading when none is — so every script written before
+// namespaces existed behaves byte-for-byte as it did, and
+// `keyring namespace use prod` is a purely additive way to work.
+//
+// The join goes through paths.JoinNamespace + normalizeArgPath's checks
+// rather than string concatenation a caller could smuggle "//" or ".."
+// through: the resolved string is still validated as a whole, segment by
+// segment, before it becomes a request.
+func resolveArgPath(arg string) (string, error) {
+	p := strings.TrimSpace(arg)
+	if p == "" {
+		return "", usagef("empty path — expected something like services/api/db/password")
+	}
+	if strings.HasPrefix(p, "/") {
+		return normalizeArgPath(p)
+	}
+	ns := currentNamespace()
+	if ns == "" {
+		return normalizeArgPath(p)
+	}
+	joined, err := paths.JoinNamespace(ns, p)
+	if err != nil {
+		return "", usagef("invalid namespace %q: %v", ns, err)
+	}
+	return normalizeArgPath(joined)
+}
+
+// resolvePrefixArg is resolveArgPath for listing prefixes, where "" means
+// "the current namespace, or /" and "/" stays the root.
+func resolvePrefixArg(arg string) (string, error) {
+	p := strings.TrimSpace(arg)
+	if p == "" {
+		if ns := currentNamespace(); ns != "" {
+			return normalizePrefix(ns)
+		}
+		return "/", nil
+	}
+	if strings.HasPrefix(p, "/") {
+		return normalizePrefix(p)
+	}
+	if ns := currentNamespace(); ns != "" {
+		return normalizePrefix(ns + "/" + p)
+	}
+	return normalizePrefix(p)
+}
 
 // normalizePrefix validates a path given as a prefix argument.
 //

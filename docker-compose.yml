@@ -77,6 +77,12 @@ services:
       COFFER_OLD_KEYS: ${COFFER_OLD_KEYS:-}
       COFFER_ADMIN_PASSWORD: ${COFFER_ADMIN_PASSWORD:-}
       COFFER_TOKEN_TTL: 12h
+      # Pool sizing passes through so the compose app can be load-checked
+      # the way a replica behaves (defaults: 10 open / 5 idle per process).
+      COFFER_DB_MAX_OPEN_CONNS: ${COFFER_DB_MAX_OPEN_CONNS:-10}
+      COFFER_DB_MAX_IDLE_CONNS: ${COFFER_DB_MAX_IDLE_CONNS:-5}
+      COFFER_DB_CONN_MAX_LIFETIME: ${COFFER_DB_CONN_MAX_LIFETIME:-30m}
+      COFFER_DB_CONN_MAX_IDLE_TIME: ${COFFER_DB_CONN_MAX_IDLE_TIME:-5m}
       COFFER_LOG_LEVEL: ${COFFER_LOG_LEVEL:-info}
     ports:
       - "127.0.0.1:8080:8080"

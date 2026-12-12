@@ -26,6 +26,7 @@ const (
 )
 
 var (
+	ErrReservedNS   = errors.New(`"users" is reserved for personal homes and cannot be a namespace`)
 	ErrEmpty        = errors.New("path is empty")
 	ErrNoLeading    = errors.New("path must start with /")
 	ErrTrailing     = errors.New("path must not end with /")
@@ -202,4 +203,56 @@ func Parent(p string) string {
 // Depth returns the number of segments in a validated path.
 func Depth(p string) int {
 	return strings.Count(strings.Trim(p, "/"), "/") + 1
+}
+
+// NamespaceOf returns the first segment of a path — the namespace a secret
+// belongs to when namespaces are modelled as the first segment (see
+// ValidateNamespace). It returns "" for the root and for a path with no
+// segments. The input is assumed validated; this is a derivation, not a
+// check.
+func NamespaceOf(p string) string {
+	p = strings.TrimPrefix(p, "/")
+	if i := strings.Index(p, "/"); i >= 0 {
+		return p[:i]
+	}
+	return p
+}
+
+// ValidateNamespace checks a namespace name: exactly one path segment, by
+// the same alphabet and bounds as any other segment, and never the reserved
+// "users" (which is where personal homes live, and which must never be
+// creatable as a shared namespace a membership could widen).
+//
+// A namespace is deliberately flat — one segment, not a prefix — so that
+// "which namespace owns this path" always has exactly one answer. Nested
+// teams belong *inside* a namespace as ordinary paths (/prod/team_a/…),
+// where prefix grants already carve them up.
+func ValidateNamespace(name string) (string, error) {
+	if name == "" {
+		return "", ErrEmpty
+	}
+	if strings.Contains(name, "/") {
+		return "", fmt.Errorf("namespace %q must be a single name, not a path", name)
+	}
+	if name == "users" {
+		return "", ErrReservedNS
+	}
+	if _, err := Validate("/" + name); err != nil {
+		return "", err
+	}
+	return name, nil
+}
+
+// JoinNamespace returns the canonical path for a relative path inside a
+// namespace: "/"+namespace+"/"+rel. rel is a path in the same spelling a
+// caller types without a namespace — no leading slash — and the result is
+// validated as a whole, so a rel that would escape ("..", "//") is refused
+// rather than resolved.
+func JoinNamespace(namespace, rel string) (string, error) {
+	ns, err := ValidateNamespace(namespace)
+	if err != nil {
+		return "", err
+	}
+	rel = strings.TrimPrefix(rel, "/")
+	return Validate("/" + ns + "/" + rel)
 }

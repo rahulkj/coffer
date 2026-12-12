@@ -54,6 +54,16 @@ var commands = []command{
 		"keyring metrics",
 		"keyring metrics | grep '^coffer_http_requests_total'",
 	}},
+	{"tokens", "create and manage named API tokens for this account", cmdTokens, false, []string{
+		"keyring tokens create --name ci-deploy --namespace prod --mode read --ttl 720h",
+		"keyring tokens create --name ci-deploy --namespace prod   # default: read-only, never expires",
+		"keyring tokens list",
+		"keyring tokens revoke ci-deploy",
+	}},
+	{"completion", "print a shell completion script (bash, zsh or fish)", cmdCompletion, false, []string{
+		"keyring completion bash >> ~/.bashrc",
+		"keyring completion zsh > \"${fpath[1]}/_keyring\"",
+	}},
 
 	{"set", "save a secret at a path", cmdSet, false, []string{
 		"keyring set services/api/db/password            # reads stdin",
@@ -101,6 +111,20 @@ var commands = []command{
 		"keyring passgen --store /tokens/api --show         # ...and print it once",
 		"keyring passgen --store /prod/db --username app    # stored as a username+password bundle",
 		"keyring passgen --store /tokens/api --local        # generated here, sent as a PUT",
+	}},
+	{"namespace", "work in a namespace: list, create, use, members", cmdNamespace, false, []string{
+		"keyring namespace use prod",
+		"keyring get db/password --raw        # resolves under /prod/… while prod is current",
+		"keyring --namespace prod get db/password --raw",
+		"keyring namespaces create team_b --use",
+	}},
+	{"exec", "run a command with secrets in its environment", cmdExec, false, []string{
+		"keyring exec --env DB_PASS=/prod/db/password --env API_KEY=api/key -- ./deploy.sh",
+		"keyring exec --env TOKEN=api/token -- sh -c 'curl -H \"Authorization: Bearer $TOKEN\" …'",
+	}},
+	{"restore", "write an earlier version of a secret back as a new version", cmdRestore, false, []string{
+		"keyring restore /prod/db/password --version 3",
+		"keyring restore db/password --version 3 --force",
 	}},
 	{"rotate", "replace the value at an existing path", cmdRotate, false, []string{
 		"keyring rotate /tokens/api --show                  # new password, same path",
@@ -185,6 +209,11 @@ func Run(args []string) int {
 		// there is one precedence rule instead of two.
 		_ = os.Setenv("COFFER_SERVER", strings.TrimRight(global.server, "/"))
 	}
+	if global.namespace != "" {
+		// Same precedence trick as --server: --namespace, then
+		// COFFER_NAMESPACE, then the stored current namespace.
+		_ = os.Setenv("COFFER_NAMESPACE", strings.Trim(global.namespace, "/"))
+	}
 
 	if len(rest) == 0 {
 		usage()
@@ -192,6 +221,9 @@ func Run(args []string) int {
 	}
 
 	name := rest[0]
+	if name == "namespaces" {
+		name = "namespace" // the plural reads naturally either way; one entry, two spellings
+	}
 	for _, c := range commands {
 		if c.name != name {
 			continue
@@ -222,6 +254,8 @@ func Run(args []string) int {
 		switch {
 		case err == nil:
 			return 0
+		case isExitCodeError(err):
+			return exitCodeOf(err)
 		case errors.Is(err, flag.ErrHelp):
 			// The flag package has already printed the usage text.
 			return 0
@@ -258,6 +292,19 @@ func isUsageError(err error) bool {
 	return errors.As(err, &ue)
 }
 
+func isExitCodeError(err error) bool {
+	var ee *exitCodeError
+	return errors.As(err, &ee)
+}
+
+func exitCodeOf(err error) int {
+	var ee *exitCodeError
+	if errors.As(err, &ee) {
+		return ee.code
+	}
+	return 1
+}
+
 // usage prints the top-level help.
 func usage() {
 	fmt.Printf("%s %s\n\n", bold("keyring"), dim("the Coffer secrets command line"))
@@ -278,12 +325,14 @@ func usage() {
 	fmt.Println(bold("Global flags:"))
 	fmt.Println("  --json           machine-readable output")
 	fmt.Println("  --server URL     server to talk to (overrides the stored one)")
+	fmt.Println("  --namespace NAME namespace for relative paths (before the sub-command)")
 	fmt.Println("  --no-color       never colorize")
 	fmt.Println("  --version        print the version")
 	fmt.Println()
 	fmt.Println(bold("Environment:"))
 	fmt.Println("  COFFER_SERVER    server URL (overrides the stored one)")
 	fmt.Println("  COFFER_TOKEN     bearer token, instead of logging in")
+	fmt.Println("  COFFER_NAMESPACE namespace for relative paths (overrides the stored current one)")
 	fmt.Println("  COFFER_METRICS_TOKEN  scrape token for `metrics`, instead of a session")
 	fmt.Println("  COFFER_USERNAME  username for `login`, to skip the prompt")
 	fmt.Println("  COFFER_PASSWORD  password for `login`, to skip the prompt")
@@ -307,7 +356,7 @@ func printCommands(keep func(command) bool) {
 
 func isSession(name string) bool {
 	switch name {
-	case "login", "logout", "whoami", "status", "keygen", "passgen":
+	case "login", "logout", "whoami", "status", "keygen", "passgen", "tokens", "completion":
 		return true
 	}
 	return false
@@ -315,7 +364,7 @@ func isSession(name string) bool {
 
 func isSecret(name string) bool {
 	switch name {
-	case "set", "get", "rm", "ls", "find", "certgen", "rotate", "export", "import":
+	case "set", "get", "rm", "ls", "find", "certgen", "rotate", "export", "import", "namespace", "exec", "restore":
 		return true
 	}
 	return false
@@ -326,12 +375,21 @@ func isSecret(name string) bool {
 // ---------------------------------------------------------------------------
 
 type globalFlags struct {
-	json    bool
-	noColor bool
-	server  string
-	help    bool
-	version bool
+	json      bool
+	noColor   bool
+	server    string
+	namespace string
+	help      bool
+	version   bool
 }
+
+// exitCodeError carries a child process's exit code (see `keyring exec`)
+// through Run's error return without flattening it to 1: a wrapped
+// command that failed with 3 is a different fact from one that failed
+// with 2, and a script's `set -e` deserves the true one.
+type exitCodeError struct{ code int }
+
+func (e *exitCodeError) Error() string { return fmt.Sprintf("exit status %d", e.code) }
 
 // extractGlobals pulls the flags that belong to `keyring` itself out of the
 // argument list, so `keyring get x --server X` and `keyring --server X get x`
@@ -368,6 +426,21 @@ func extractGlobals(args []string) ([]string, globalFlags, error) {
 			}
 			global.server = args[i+1]
 			i++
+		case "--namespace":
+			// Global only before the sub-command, like --url: after it,
+			// the name belongs to the command (`tokens create
+			// --namespace prod` is that token's scope, and swallowing it
+			// here would set the working namespace instead). The
+			// equality form rides along for the same reason.
+			if len(rest) == 0 {
+				if i+1 >= len(args) {
+					return nil, global, fmt.Errorf("%s needs a value, e.g. --namespace prod", arg)
+				}
+				global.namespace = args[i+1]
+				i++
+			} else {
+				rest = append(rest, arg)
+			}
 		case "--url":
 			// `--url` is a global alias for --server only before the
 			// sub-command. After it, the name belongs to the command:
@@ -384,6 +457,10 @@ func extractGlobals(args []string) ([]string, globalFlags, error) {
 				rest = append(rest, arg)
 			}
 		default:
+			if len(rest) == 0 && strings.HasPrefix(arg, "--namespace=") {
+				global.namespace = strings.TrimPrefix(arg, "--namespace=")
+				continue
+			}
 			rest = append(rest, arg)
 		}
 	}

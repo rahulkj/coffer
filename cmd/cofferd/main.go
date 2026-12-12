@@ -22,6 +22,7 @@ import (
 	"github.com/rahulkj/coffer/internal/crypto"
 	"github.com/rahulkj/coffer/internal/server"
 	"github.com/rahulkj/coffer/internal/store"
+	"github.com/rahulkj/coffer/internal/ttl"
 )
 
 const usage = `cofferd — encrypted secrets server
@@ -29,6 +30,7 @@ const usage = `cofferd — encrypted secrets server
 Usage:
   cofferd                 run the server
   cofferd healthcheck     probe a running server and exit 0/1 (for HEALTHCHECK)
+  cofferd rekey [--dry-run]  rewrap every secret (live rows and history) under the active key
   cofferd -h | --help     show this help
   cofferd -version        print version
 
@@ -36,13 +38,18 @@ Environment:
   COFFER_LISTEN           address to listen on            (default :8080)
   COFFER_DB_DRIVER        "postgres" or "sqlite"          (default sqlite)
   DATABASE_URL            postgres connection string
-  COFFER_DB_MAX_OPEN_CONNS  postgres connection-pool ceiling (default 10)
-  COFFER_DB_MAX_IDLE_CONNS  postgres idle connections        (default 5)
+  COFFER_DB_MAX_OPEN_CONNS  postgres connection-pool ceiling per replica (default 10)
+  COFFER_DB_MAX_IDLE_CONNS  postgres idle connections per replica        (default 5)
+  COFFER_DB_CONN_MAX_LIFETIME  recycle pooled connections after this long (default 30m)
+  COFFER_DB_CONN_MAX_IDLE_TIME close idle pooled connections after this long (default 5m)
   COFFER_SQLITE_PATH      sqlite file path                (default ./coffer.db)
   COFFER_MASTER_KEY       base64 32-byte key, REQUIRED
   COFFER_ACTIVE_KEY_ID    id the active key is stored under (default k1)
   COFFER_OLD_KEYS         retired keys, "id=base64,id=base64" — decrypt only
   COFFER_TOKEN_TTL        how long a bearer token lives    (default 12h)
+  COFFER_ALLOW_NEVER_TOKENS  set to "false" to refuse never-expiring API tokens (default true)
+  COFFER_TOKEN_MAX_TTL    longest finite API-token lifetime, e.g. 8760h/365d (default: no cap)
+  COFFER_NAMESPACES       set to "false" to turn off namespace membership enforcement (default true)
   COFFER_ADMIN_USERNAME   bootstrap admin username         (default admin)
   COFFER_ADMIN_PASSWORD   bootstrap admin password; generated if unset
   COFFER_LOG_LEVEL        debug, info, warn, error         (default info)
@@ -73,6 +80,18 @@ func main() {
 			// `docker inspect` output nobody reads until something is
 			// already wrong.
 			os.Exit(runHealthCheck())
+		case "rekey":
+			dryRun := false
+			for _, a := range os.Args[2:] {
+				switch a {
+				case "--dry-run", "-dry-run":
+					dryRun = true
+				default:
+					fmt.Fprintf(os.Stderr, "cofferd rekey: unknown argument %q\n\n%s", a, usage)
+					os.Exit(1)
+				}
+			}
+			os.Exit(runRekey(dryRun))
 		default:
 			fmt.Fprintf(os.Stderr, "cofferd: unknown argument %q\n\n%s", os.Args[1], usage)
 			os.Exit(1)
@@ -122,8 +141,8 @@ func run() error {
 	}
 	defer st.Close()
 
-	ttl, err := time.ParseDuration(env("COFFER_TOKEN_TTL", "12h"))
-	if err != nil || ttl <= 0 {
+	tokenTTL, err := time.ParseDuration(env("COFFER_TOKEN_TTL", "12h"))
+	if err != nil || tokenTTL <= 0 {
 		return fmt.Errorf("COFFER_TOKEN_TTL must be a positive duration, got %q", os.Getenv("COFFER_TOKEN_TTL"))
 	}
 
@@ -141,9 +160,23 @@ func run() error {
 		loginRate = n
 	}
 
+	// API-token policy: never-expiring tokens are allowed unless the
+	// operator says otherwise, and a finite cap is opt-in. Both are
+	// refusal-side knobs — they can only make minting fail with a named
+	// reason, never widen a token.
+	allowNever := !strings.EqualFold(env("COFFER_ALLOW_NEVER_TOKENS", "true"), "false")
+	var tokenMaxTTL time.Duration
+	if raw := strings.TrimSpace(os.Getenv("COFFER_TOKEN_MAX_TTL")); raw != "" {
+		d, err := ttl.Parse(raw)
+		if err != nil || d == ttl.Never {
+			return fmt.Errorf("COFFER_TOKEN_MAX_TTL must be a positive duration like 8760h or 365d, got %q", raw)
+		}
+		tokenMaxTTL = d
+	}
+
 	cfg := server.Config{
 		Addr:              env("COFFER_LISTEN", ":8080"),
-		TokenTTL:          ttl,
+		TokenTTL:          tokenTTL,
 		BootstrapAdmin:    env("COFFER_ADMIN_USERNAME", "admin"),
 		BootstrapPassword: os.Getenv("COFFER_ADMIN_PASSWORD"),
 		// Cookies are only set by nothing in this API — tokens travel in
@@ -155,6 +188,9 @@ func run() error {
 		MetricsToken:             strings.TrimSpace(os.Getenv("COFFER_METRICS_TOKEN")),
 		LoginAttemptsPerMinute:   loginRate,
 		DisablePersonalNamespace: strings.EqualFold(env("COFFER_PERSONAL_NAMESPACE", "true"), "false"),
+		DisableNamespaces:        strings.EqualFold(env("COFFER_NAMESPACES", "true"), "false"),
+		DisableNeverTokens:       !allowNever,
+		TokenMaxTTL:              tokenMaxTTL,
 	}
 
 	if created, err := server.Bootstrap(ctx, st, cfg, log); err != nil {
@@ -164,6 +200,40 @@ func run() error {
 	}
 
 	srv := server.New(cfg, st, ring, log)
+
+	if st.Driver() == store.DriverPostgres {
+		// The number to multiply by the replica count and compare against
+		// Postgres max_connections (minus headroom for admin/migration
+		// sessions). Logged once at boot so the arithmetic is visible
+		// before the database starts refusing connections.
+		log.Info("database pool", "driver", st.Driver(), "max_open_conns_per_replica", st.PoolMaxOpenConns())
+	}
+
+	// Retention: expired tokens are purged after a 30-day grace (recent
+	// ones stay as investigation evidence), at boot and then daily. This
+	// is the caller PurgeExpiredTokens never had — without it the tokens
+	// table only ever grows, one dead row per login.
+	go func() {
+		purge := func() {
+			grace := time.Now().Add(-30 * 24 * time.Hour).UTC().Format(time.RFC3339)
+			if n, err := st.PurgeExpiredTokens(ctx, grace); err != nil {
+				log.Error("purge expired tokens failed", "err", err)
+			} else if n > 0 {
+				log.Info("purged expired tokens", "count", n)
+			}
+		}
+		purge()
+		ticker := time.NewTicker(24 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				purge()
+			}
+		}
+	}()
 
 	httpSrv := &http.Server{
 		Addr:              cfg.Addr,
@@ -217,6 +287,116 @@ func run() error {
 	}
 	log.Info("stopped")
 	return nil
+}
+
+// runRekey rewraps every secret's DEK under the active master key — the
+// live rows and their history — so a retired key can be dropped from
+// COFFER_OLD_KEYS.
+//
+// It is an offline subcommand rather than an HTTP endpoint for the same
+// reason healthcheck is: rewrapping is an operator act against the whole
+// store, it can take as long as the store takes, and it should run with
+// the server stopped (or at least known-quiescent) rather than racing
+// live writes through an admin route. Each row is conditional on the key
+// it was read under (Store.Rekey pins key_id), so a row changed under the
+// rekey is skipped loudly rather than overwritten silently, and a
+// re-run after an interruption is safe: rows already on the active key
+// are counted and passed over.
+//
+// Exit codes mirror healthcheck: 0 done (or, with --dry-run, counted),
+// 1 configuration, store or rewrap failure. Counts go to stdout; nothing
+// here touches a secret value — the payload bytes are never read, only
+// the ~60-byte wrapped DEKs.
+func runRekey(dryRun bool) int {
+	ctx := context.Background()
+	ring, err := buildRing()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "cofferd rekey: "+err.Error())
+		return 1
+	}
+	st, err := openStore(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "cofferd rekey: "+err.Error())
+		return 1
+	}
+	defer st.Close()
+
+	active := ring.ActiveID()
+
+	live, err := st.AllSecrets(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "cofferd rekey: "+err.Error())
+		return 1
+	}
+	movedLive, alreadyLive, skipped := 0, 0, 0
+	for _, sec := range live {
+		if sec.KeyID == active {
+			alreadyLive++
+			continue
+		}
+		if dryRun {
+			movedLive++
+			continue
+		}
+		_, newWrapped, err := ring.Rewrap(sec.KeyID, sec.Path, sec.WrappedDEK)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "cofferd rekey: %s (key %s): %v\n", sec.Path, sec.KeyID, err)
+			return 1
+		}
+		if err := st.Rekey(ctx, sec.Path, sec.KeyID, active, newWrapped); err != nil {
+			if err == store.ErrNotFound {
+				skipped++
+				continue
+			}
+			fmt.Fprintln(os.Stderr, "cofferd rekey: "+err.Error())
+			return 1
+		}
+		movedLive++
+	}
+
+	versions, err := st.AllSecretVersions(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "cofferd rekey: "+err.Error())
+		return 1
+	}
+	movedVersions := 0
+	for _, sec := range versions {
+		if sec.KeyID == active {
+			continue
+		}
+		if dryRun {
+			movedVersions++
+			continue
+		}
+		_, newWrapped, err := ring.Rewrap(sec.KeyID, sec.Path, sec.WrappedDEK)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "cofferd rekey: %s version %d (key %s): %v\n", sec.Path, sec.Version, sec.KeyID, err)
+			return 1
+		}
+		if err := st.RekeyVersion(ctx, sec.Path, sec.Version, sec.KeyID, active, newWrapped); err != nil {
+			if err == store.ErrNotFound {
+				skipped++
+				continue
+			}
+			fmt.Fprintln(os.Stderr, "cofferd rekey: "+err.Error())
+			return 1
+		}
+		movedVersions++
+	}
+
+	verb := "rewrapped"
+	if dryRun {
+		verb = "would rewrap"
+	}
+	fmt.Printf("active key %s: %s %d live secret(s) and %d version row(s); %d already on the active key", active, verb, movedLive, movedVersions, alreadyLive)
+	if skipped > 0 {
+		fmt.Printf("; %d skipped (changed under the rekey — re-run to catch them)", skipped)
+	}
+	fmt.Println()
+	if dryRun {
+		fmt.Println("dry run — nothing was written")
+	}
+	return 0
 }
 
 // runHealthCheck probes a running server and returns a process exit code.
@@ -360,12 +540,19 @@ func openStore(ctx context.Context) (*store.Store, error) {
 	// concurrency after checking Postgres max_connections, or shrink it when
 	// adding replicas, instead of editing the hard-coded default.
 	if driver == store.DriverPostgres {
+		// Effective values start at the store defaults (10/5), so the
+		// idle≤open clamp below applies to what will actually be
+		// configured, not just what was typed: setting only
+		// COFFER_DB_MAX_OPEN_CONNS=3 against the default idle of 5 clamps
+		// idle to 3, the same end state database/sql always produced.
+		maxOpen, maxIdle := 10, 5
 		if raw := strings.TrimSpace(os.Getenv("COFFER_DB_MAX_OPEN_CONNS")); raw != "" {
 			n, err := strconv.Atoi(raw)
 			if err != nil || n <= 0 {
 				st.Close()
 				return nil, fmt.Errorf("COFFER_DB_MAX_OPEN_CONNS must be a positive integer, got %q", raw)
 			}
+			maxOpen = n
 			st.SetMaxOpenConns(n)
 		}
 		if raw := strings.TrimSpace(os.Getenv("COFFER_DB_MAX_IDLE_CONNS")); raw != "" {
@@ -374,7 +561,32 @@ func openStore(ctx context.Context) (*store.Store, error) {
 				st.Close()
 				return nil, fmt.Errorf("COFFER_DB_MAX_IDLE_CONNS must be a non-negative integer, got %q", raw)
 			}
+			maxIdle = n
 			st.SetMaxIdleConns(n)
+		}
+		if maxIdle > maxOpen {
+			// Clamp rather than refuse: database/sql silently capped idle
+			// at open before this check existed, so an existing deployment
+			// with idle>open boots today and must not stop booting on
+			// upgrade. The effective pair is what the startup log shows.
+			maxIdle = maxOpen
+			st.SetMaxIdleConns(maxIdle)
+		}
+		for _, setting := range []struct {
+			env   string
+			apply func(time.Duration)
+		}{
+			{"COFFER_DB_CONN_MAX_LIFETIME", st.SetConnMaxLifetime},
+			{"COFFER_DB_CONN_MAX_IDLE_TIME", st.SetConnMaxIdleTime},
+		} {
+			if raw := strings.TrimSpace(os.Getenv(setting.env)); raw != "" {
+				d, err := time.ParseDuration(raw)
+				if err != nil || d < 0 {
+					st.Close()
+					return nil, fmt.Errorf("%s must be a non-negative duration like 30m (0 means no limit), got %q", setting.env, raw)
+				}
+				setting.apply(d)
+			}
 		}
 	}
 	// The directory is created 0700 above, but the file itself is created by

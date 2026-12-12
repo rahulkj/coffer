@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Coffer — Encrypted Secrets Store</title>
-  <meta name="description" content="Coffer is an encrypted secrets store with cofferd server and keyring CLI: path-based secrets, envelope encryption, grants, audit, and simple operations." />
+  <meta name="description" content="Coffer is an encrypted secrets store with cofferd server and keyring CLI: path-based secrets, envelope encryption, namespace-scoped API tokens, prefix grants, audit, and simple operations." />
   <link rel="stylesheet" href="css/styles.css" />
 </head>
 <body>
@@ -34,6 +34,7 @@
           <p class="lead"><strong>Coffer</strong> is a Go-based secrets store: <code>cofferd</code> keeps every secret encrypted at rest in a database, and <code>keyring</code> lets users and automation authenticate, read, write, generate, rotate, and audit secrets by hierarchical path.</p>
           <div class="badges">
             <span class="badge">Envelope encryption (AES-256-GCM)</span>
+            <span class="badge">Namespaces &amp; scoped API tokens</span>
             <span class="badge">Path-based grants &amp; audit</span>
             <span class="badge">Postgres or SQLite</span>
             <span class="badge">HTTP API + CLI</span>
@@ -48,8 +49,11 @@ export COFFER_MASTER_KEY="$(./bin/keyring keygen)"
 
 export COFFER_SERVER=http://127.0.0.1:8080
 ./bin/keyring login --user admin
-printf 'a-long-secret-value' | ./bin/keyring set services/api/db/password
-./bin/keyring get services/api/db/password --raw</code></pre>
+./bin/keyring namespace use services   # relative paths now land under /services/
+printf 'a-long-secret-value' | ./bin/keyring set api/db/password
+./bin/keyring get api/db/password --raw
+# a token for CI: read-only inside one namespace, expiring in 30 days
+./bin/keyring tokens create --name ci --namespace services --mode read --ttl 720h</code></pre>
           <p class="small muted">Bootstrap admin password is generated once and printed to server logs when not preconfigured.</p>
         </div>
       </div>
@@ -62,8 +66,9 @@ printf 'a-long-secret-value' | ./bin/keyring set services/api/db/password
           <ul class="list-tight">
             <li>Stores secrets at strict hierarchical paths (e.g. <code>/services/api/db/password</code>)</li>
             <li>Encrypts values at rest with envelope encryption and path-bound AAD</li>
-            <li>Authenticates users, mints bearer tokens, and enforces prefix grants</li>
-            <li>Supports typed credentials, version history, generate/rotate flows, and audit logging</li>
+            <li>Authenticates users, enforces prefix grants, and registers namespaces as first-segment tenants with membership</li>
+            <li>Mints named, namespace-scoped API tokens for automation — hours, days, years, or never expiring</li>
+            <li>Supports typed credentials, version history (with restore), generate/rotate flows, <code>exec</code> env injection, and audit logging</li>
           </ul>
         </div>
         <div class="card">
@@ -96,6 +101,8 @@ printf 'a-long-secret-value' | ./bin/keyring set services/api/db/password
           <p>Paths must start with <code>/</code>, contain no trailing slash, no <code>//</code>, no <code>.</code>/<code>..</code> segments, and use only letters, digits, <code>.</code>, and <code>_</code> per segment. Invalid paths are rejected so the authorized string and stored string are identical.</p>
           <h3>Grants &amp; roles</h3>
           <p>Admins have full access. Non-admin users access secrets by prefix grants (<code>read</code>/<code>write</code>), with the most specific matching prefix deciding. Users typically also get a personal namespace under <code>/users/&lt;name&gt;</code>.</p>
+          <h3>Namespaces &amp; API tokens</h3>
+          <p>The first path segment is a tenant: <code>/prod/…</code> registers namespace <code>prod</code>, whose members (reader/writer/admin) are gated on top of grants. Work inside one with <code>keyring namespace use prod</code> and relative paths. Automation authenticates with named API tokens confined to one namespace and mode — <code>--ttl 720h</code>, <code>30d</code>, <code>1y</code>, or never expiring by default — revocable any time, and never able to administer.</p>
           <h3>Auditability</h3>
           <p>Reads/writes/generation/rotation and denied attempts are auditable. Audit records never contain secret values or bearer tokens.</p>
         </div>

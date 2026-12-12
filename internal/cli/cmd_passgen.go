@@ -127,7 +127,7 @@ func cmdPassgen(fs *flag.FlagSet, args []string) error {
 		return nil
 	}
 
-	path, err := normalizeArgPath(*store)
+	path, err := resolveArgPath(*store)
 	if err != nil {
 		return err
 	}
@@ -384,7 +384,7 @@ func cmdRotate(fs *flag.FlagSet, args []string) error {
 			"       keyring rotate /prod/tls/leaf --ca-path /prod/tls/ca\n" +
 			"       keyring rotate /tokens/api --length 64 --show")
 	}
-	path, err := normalizeArgPath(fs.Arg(0))
+	path, err := resolveArgPath(fs.Arg(0))
 	if err != nil {
 		return err
 	}
@@ -394,6 +394,14 @@ func cmdRotate(fs *flag.FlagSet, args []string) error {
 	}
 	if (*caCert != "" || *caKey != "") && *caPath != "" {
 		return usagef("--ca-path cannot be combined with --ca-cert/--ca-key — the CA is either in Coffer or in a file, not both")
+	}
+	caPathResolved := *caPath
+	if caPathResolved != "" {
+		resolved, err := resolveArgPath(caPathResolved)
+		if err != nil {
+			return err
+		}
+		caPathResolved = resolved
 	}
 
 	cfg, client, err := authedClient()
@@ -441,7 +449,7 @@ func cmdRotate(fs *flag.FlagSet, args []string) error {
 		return rotateCertificate(client, cfg, path, fields, isBundle, typ, *force, certOverrides{
 			cn: *cn, dns: dns.specs, ips: ips.specs, days: *days, keyType: *keyType,
 			outCert: *outCert, outKey: *outKey,
-			caCert: *caCert, caKey: *caKey, caPath: *caPath,
+			caCert: *caCert, caKey: *caKey, caPath: caPathResolved,
 		})
 	}
 	opts, err := generationOptions(*length, *alphabet, *symbols)

@@ -162,5 +162,34 @@ because `no grant → denied`, and there is no implicit read anywhere.
   blocklist, the normalized check treats `Password`, `Password1!`-style all
   equal, and no freehand rule that rotates annoys users into recycling
   cultures. Keep it that way.
-- Tokens stored as sha256, 12h default TTL, revokable because the hash is
-  enough.
+- Tokens stored as sha256, revokable because the hash is enough. Two
+  kinds share the table (ADR 0013): **session** tokens (login, 12h
+  `COFFER_TOKEN_TTL`, unrestricted) and **named API tokens** (minted only
+  by a session, confined to one namespace + mode, ttl optional — omitted
+  means never expires, with `COFFER_ALLOW_NEVER_TOKENS` /
+  `COFFER_TOKEN_MAX_TTL` as operator refusals). API tokens can never
+  administer or mint; the token gate runs before the admin bypass, so an
+  admin's API token stays scoped. Never-expiry is a flag plus a
+  far-future `expires_at` sentinel (the column stays NOT NULL on both
+  dialects; `PurgeExpiredTokens` is wired in `cmd/cofferd` at boot/daily).
+
+## Namespaces and tokens (ADR 0012/0013)
+
+- A namespace is the **first path segment**, flat, `users` reserved.
+  Canonical paths never change — the AAD input is untouched, which is the
+  whole reason for prefix-as-namespace over a storage column (that would
+  need a reseal migration).
+- Authorization order in `s.check`: token scope → prefix grants →
+  namespace membership. Grants before membership is deliberate: existing
+  denial messages name the deciding grant; membership only refuses
+  someone grants admitted. Registered namespace ⇒ membership required
+  (`reader` can't write, disabled refuses); unregistered ⇒ grant-only
+  legacy; namespaces crystallise on first write/from grants (backfill on
+  boot derives memberships only for rows it creates, so a removed member
+  stays removed across restarts). `COFFER_NAMESPACES=false` is rollback.
+- Rekey is wired: `cofferd rekey [--dry-run]` offline, live rows **and**
+  `secret_versions` (`RekeyVersion`), resumable via the key_id pin.
+- Keyring's current namespace is local config (`namespace` field) +
+  `COFFER_NAMESPACE` + `--namespace` **before** the sub-command only
+  (after it, the flag belongs to the command — `tokens create`). One
+  `resolveArgPath`/`resolvePrefixArg`; absolute paths never rewritten.

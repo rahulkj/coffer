@@ -81,6 +81,20 @@
               <td><span class="pill no">Weak/none</span></td>
             </tr>
             <tr>
+              <td>Tenancy / namespaces</td>
+              <td><span class="pill ok">Yes</span> (first-segment namespaces with membership ceilings over grants; CLI current-namespace)</td>
+              <td><span class="pill ok">Yes</span> (namespaces/auth mounts, richer model)</td>
+              <td><span class="pill mid">Varies</span> (accounts/projects)</td>
+              <td><span class="pill no">No</span></td>
+            </tr>
+            <tr>
+              <td>Long-lived service tokens</td>
+              <td><span class="pill ok">Yes</span> (named, namespace-scoped, revocable; TTL hours→years or never, operator-cappable)</td>
+              <td><span class="pill ok">Yes</span> (token roles, renewable tokens)</td>
+              <td><span class="pill mid">Varies</span> (IAM/service credentials)</td>
+              <td><span class="pill no">Static values in files</span></td>
+            </tr>
+            <tr>
               <td>Audit trail for secret access/mutation</td>
               <td><span class="pill ok">Built-in audit log</span></td>
               <td><span class="pill ok">Yes</span> (audit devices)</td>

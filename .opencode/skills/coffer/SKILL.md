@@ -30,7 +30,8 @@ cmd/cofferd/     main, env config, healthcheck subcommand
 cmd/keyring/     CLI entrypoint
 internal/cli/    command tree, config, HTTP client, rendering   (see keyring skill)
 internal/crypto/ envelope encryption — only place plaintext exists
-internal/paths/  path validation, prefix matching
+internal/paths/  path validation, prefix matching, namespace names
+internal/ttl/    human durations for token lifetimes (d/w/y, never)
 internal/auth/   Argon2id, password policy (no composition rules), tokens as sha256
 internal/rng/    the CSPRNG draws behind generated credentials
 internal/store/  one SQL layer for Postgres AND SQLite
@@ -59,7 +60,7 @@ go test -race ./...
 
 `make smoke` is the gate people write against `ci/smoke.sh`. It's Linux-grep
 and BSD-stat fragile (we fixed both): on a fresh CI runner, always assume the
-point of the run is that it compiles and all 50+ assertions pass; an
+point of the run is that it compiles and all assertions pass; an
 assertion-failing smoke test is your code bug, not infrastructure — check the
 `kept for inspection` line of the output.
 
@@ -107,8 +108,8 @@ assertion-failing smoke test is your code bug, not infrastructure — check the
 
 ```bash
 SITE_NAME=coffer IMAGE=... PLATFORM=vm DOMAIN_NAME=... DB_DRIVER=pg \
-  DATABASE_URL=... COFFER_MASTER_KEY=... envsubst < k8s/deployment.yaml | \
-  go run ./ci validate-manifest -
+  DATABASE_URL=... COFFER_MASTER_KEY=... envsubst < k8s/deployment.yaml > /tmp/rendered.yaml
+go run ./ci validate-manifest /tmp/rendered.yaml
 ```
 
 Details that actually need the references: the crypto/rotate story →

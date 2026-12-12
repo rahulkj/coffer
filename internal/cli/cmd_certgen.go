@@ -508,7 +508,7 @@ func cmdCertgen(fs *flag.FlagSet, args []string) error {
 		return err
 	}
 	if *caPath != "" {
-		caPath, err := normalizeArgPath(*caPath)
+		caPath, err := resolveArgPath(*caPath)
 		if err != nil {
 			return err
 		}
@@ -543,7 +543,7 @@ func cmdCertgen(fs *flag.FlagSet, args []string) error {
 	}
 
 	if *store != "" {
-		path, err := normalizeArgPath(*store)
+		path, err := resolveArgPath(*store)
 		if err != nil {
 			return err
 		}

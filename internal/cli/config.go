@@ -28,6 +28,18 @@ type Config struct {
 	UserID    string `json:"user_id,omitempty"`
 	Role      string `json:"role,omitempty"`
 	ExpiresAt string `json:"expires_at,omitempty"`
+	// TokenKind is "session" when the stored token came from a password
+	// login (the only kind allowed to mint/revoke API tokens). It is a
+	// hint for pre-flight messaging only — the server enforces it, and a
+	// COFFER_TOKEN of unknown kind is sent as-is.
+	TokenKind string `json:"token_kind,omitempty"`
+	// Namespace is the current namespace: relative paths resolve under
+	// /<namespace>/… . Set by `keyring namespace use`, overridden per
+	// invocation by --namespace / COFFER_NAMESPACE. Empty means the
+	// legacy behaviour — a path typed without a leading slash is rooted
+	// at /, exactly as before namespaces existed.
+	Namespace         string `json:"namespace,omitempty"`
+	PreviousNamespace string `json:"previous_namespace,omitempty"`
 }
 
 // defaultServer is used only when nothing else supplies one. It is a
@@ -152,6 +164,9 @@ func loadConfig() Config {
 	if v := os.Getenv("COFFER_TOKEN"); v != "" {
 		cfg.Token = v
 	}
+	if v := os.Getenv("COFFER_NAMESPACE"); v != "" {
+		cfg.Namespace = v
+	}
 	if v := os.Getenv("COFFER_USERNAME"); v != "" {
 		cfg.Username = v
 	}
@@ -210,6 +225,10 @@ func clearToken(cfg Config) error {
 	cfg.UserID = ""
 	cfg.Role = ""
 	cfg.ExpiresAt = ""
+	cfg.TokenKind = ""
+	// Namespace deliberately survives logout: it is a working-folder
+	// choice, not a credential, and re-choosing it after every login is
+	// friction with no security in it.
 	return saveConfig(cfg)
 }
 

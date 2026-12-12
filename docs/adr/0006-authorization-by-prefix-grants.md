@@ -1,7 +1,10 @@
 # ADR 0006: Authorization by prefix grants and personal namespaces
 
-- **Status:** Accepted
+- **Status:** Accepted (amended by ADR 0012)
 - **Date:** 2026-11-15
+- **Amendment (2026-12-12):** registered namespaces add a membership
+  ceiling on top of grants — see ADR 0012. The grant model below is
+  unchanged and remains the prefix decision inside a namespace.
 
 ## Context
 

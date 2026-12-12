@@ -39,10 +39,10 @@ flowchart LR
   User[Operator / Developer] -->|keyring CLI| CLI[keyring]
   App[Service / Automation] -->|HTTP JSON + Bearer token| API[cofferd API]
   CLI -->|HTTP JSON| API
-  API --> Auth[Auth &amp; AuthZ\nArgon2id, tokens, prefix grants]
+  API --> Auth[Auth &amp; AuthZ\nArgon2id, session + API tokens,\nprefix grants, namespace membership]
   API --> Crypto[Crypto Ring\nEnvelope encryption, AAD=path]
   API --> Store[(Store\nPostgres or SQLite)]
-  Store --> Data[Users, grants, tokens,\nencrypted secrets/versions, audit]
+  Store --> Data[Users, grants, namespaces/members, tokens,\nencrypted secrets/versions, audit]
   CI[CI/CD Pipeline] -->|build/test/image/release| Reg[Registry / Releases]
   CI -->|render + validate manifests| GitOps[deployment-manifests repo]
   GitOps --> K8s[Kubernetes clusters]
@@ -89,7 +89,7 @@ sequenceDiagram
 
   U->>K: set /services/api/db/password
   K->>S: PUT /api/v1/secrets/{path} + Bearer token
-  S->>A: Validate token + authorize write on path
+  S->>A: Validate token scope, then authorize write (grant + namespace membership)
   A-->>S: allowed (most-specific grant/admin)
   S->>S: Validate path/type/body schema
   S->>C: Seal(path as AAD, plaintext)
@@ -112,7 +112,7 @@ sequenceDiagram
   participant R as Crypto Ring
 
   C->>S: GET /api/v1/secrets/{path} + Bearer token
-  S->>A: Authorize read on path
+  S->>A: Token scope, then authorize read (grant + namespace membership)
   alt denied
     A-->>S: denied
     S->>D: Append audit event (denied)
@@ -159,6 +159,38 @@ sequenceDiagram
       </section>
 
       <section class="card section">
+        <h2>Named API token: mint once, scoped requests after</h2>
+        <pre class="mermaid">
+sequenceDiagram
+  autonumber
+  actor U as Human (session)
+  actor CI as Automation
+  participant K as keyring
+  participant S as cofferd
+  participant D as Store
+
+  U->>K: keyring tokens create --name ci --namespace prod --ttl 720h
+  K->>S: POST /api/v1/auth/tokens {name, namespace, mode, ttl_seconds?} + session token
+  S->>S: scope no wider than the session? (authorize /prod)
+  S->>D: Store SHA-256 hash + scope + expiry (null ttl = never)
+  S-->>K: 201 {token shown once, ...metadata}
+  K-->>U: Copy value into CI secret store (COFFER_TOKEN)
+
+  CI->>S: GET /api/v1/secrets/prod/db/password + API token
+  S->>S: token gate: namespace=prod, mode allows read?
+  S->>S: grant check, then namespace membership
+  S-->>CI: 200 secret (403 outside prod / on write if read-only)
+
+  U->>K: keyring tokens revoke ci
+  K->>S: DELETE /api/v1/auth/tokens/ci + session token
+  S->>D: Revoke token row (audit token.revoke)
+  CI->>S: any request with the old token
+  S-->>CI: 401
+        </pre>
+        <p class="small muted">API tokens can never mint tokens or administer — minting/revoking always requires a password session. Omitting <code>--ttl</code> mints a never-expiring token unless the server refuses them (<code>COFFER_ALLOW_NEVER_TOKENS=false</code>).</p>
+      </section>
+
+      <section class="card section">
         <h2>CI/CD and deployment workflow</h2>
         <pre class="mermaid">
 flowchart TD
@@ -179,24 +211,31 @@ flowchart TD
       </section>
 
       <section class="card section">
-        <h2>Authorization decision (most-specific prefix)</h2>
+        <h2>Authorization decision (token scope → grants → namespace)</h2>
         <pre class="mermaid">
 flowchart TD
   R[Request: action on path] --> T{Valid token?}
   T -->|No| D401[401 Unauthorized]
-  T -->|Yes| Admin{Admin role?}
+  T -->|Yes| TG{API token scope ok?\nnamespace + mode}
+  TG -->|No| DenyT[403 Deny - outside token scope]
+  TG -->|Yes| Admin{Admin role?}
   Admin -->|Yes| Allow[Allow]
   Admin -->|No| G[Find matching prefix grants]
   G --> M{Any match?}
   M -->|No| Deny[403 Deny - no covering grant]
   M -->|Yes| S[Select most-specific prefix]
   S --> P{Required mode present?}
-  P -->|Yes| Allow
   P -->|No| Deny2[403 Deny - mode not granted]
+  P -->|Yes| NS{Registered namespace?\nmember with sufficient role?}
+  NS -->|No| Deny3[403 Deny - not a member / reader]
+  NS -->|Yes| Allow
   Allow --> AuditA[Audit action]
   Deny --> AuditD[Audit denied attempt]
   Deny2 --> AuditD
+  Deny3 --> AuditD
+  DenyT --> AuditD
         </pre>
+        <p class="small muted">Token scope binds even administrators (an admin's API token is a service credential, not a session); the admin bypass applies to grants and membership after it. Unregistered namespaces and one's own <code>/users/&lt;name&gt;</code> home skip the membership step.</p>
       </section>
     </div>
   </main>

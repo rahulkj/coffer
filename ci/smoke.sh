@@ -607,6 +607,79 @@ done
 assert_exit "ls / works" 0 "$K" ls /
 
 # ---------------------------------------------------------------------------
+# Namespaces and named tokens
+# ---------------------------------------------------------------------------
+echo "• namespaces and tokens"
+
+# The namespace crystallises the working folder: create it current, then
+# relative paths land under it and absolute paths are untouched.
+"$K" namespace create smokens --use >/dev/null 2>&1 || bad "namespace create failed"
+ok "namespace create --use"
+printf '%s\n' 'ns-scoped-value' | "$K" set db/password >/dev/null 2>&1 || bad "relative set failed"
+assert_eq "a relative set landed in the current namespace" \
+  "$("$K" get /smokens/db/password --raw 2>/dev/null)" "ns-scoped-value"
+assert_eq "a relative get reads it back" \
+  "$("$K" get db/password --raw 2>/dev/null)" "ns-scoped-value"
+assert_contains "ls with no prefix lists the current namespace" \
+  "$("$K" ls --json 2>/dev/null || true)" "/smokens/db/password"
+"$K" namespace use none >/dev/null 2>&1 || bad "namespace use none failed"
+assert_exit "after clearing, the relative path is root-relative again" 1 "$K" get db/password
+
+# A named token: stdout is the value and nothing else, stderr says it was
+# shown once, and the default lifetime is never.
+TOK_FILE="$SCRATCH/tok.err"
+API_TOKEN="$("$K" tokens create --name smoke-ci --namespace smokens --mode read 2>"$TOK_FILE")" \
+  || bad "tokens create failed"
+if [ -n "$API_TOKEN" ]; then ok "tokens create printed a value"; else bad "tokens create printed no value"; fi
+assert_contains "tokens create warns the value is shown once" "$(cat "$TOK_FILE")" "shown once"
+assert_eq "the token reads inside its namespace" \
+  "$(COFFER_TOKEN="$API_TOKEN" "$K" get /smokens/db/password --raw 2>/dev/null)" "ns-scoped-value"
+assert_exit "the read-only token cannot write" 1 \
+  sh -c 'printf "%s\n" x | COFFER_TOKEN="$1" "$2" set smokens/db/password --force >/dev/null 2>&1' _ "$API_TOKEN" "$K"
+assert_exit "the token cannot read outside its namespace" 1 \
+  env COFFER_TOKEN="$API_TOKEN" "$K" get /prod/history --raw
+assert_exit "the token cannot mint further tokens" 1 \
+  env COFFER_TOKEN="$API_TOKEN" "$K" tokens create --name evil --namespace smokens
+assert_contains "tokens list names the never-expiring token" \
+  "$("$K" tokens list --never 2>/dev/null || true)" "smoke-ci"
+
+# A finite token honours days, and --out keeps the value off stdout.
+"$K" tokens create --name smoke-finite --namespace smokens --ttl 7d --out "$SCRATCH/finite.token" >/dev/null 2>&1 \
+  || bad "finite token create failed"
+FINITE_TOKEN="$(cat "$SCRATCH/finite.token")"
+assert_eq "the finite token works" \
+  "$(COFFER_TOKEN="$FINITE_TOKEN" "$K" get /smokens/db/password --raw 2>/dev/null)" "ns-scoped-value"
+FINITE_LIST="$("$K" tokens show smoke-finite 2>/dev/null || true)"
+assert_not_contains "the finite token is not a never token" "$FINITE_LIST" "never"
+
+# Revocation through the session kills the presented token everywhere.
+"$K" tokens revoke smoke-ci --force >/dev/null 2>&1 || bad "tokens revoke failed"
+assert_exit "a revoked token no longer authenticates" 1 \
+  env COFFER_TOKEN="$API_TOKEN" "$K" get /smokens/db/password --raw
+
+# exec puts the secret in one child's environment and propagates its code.
+# shellcheck disable=SC2016
+assert_eq "exec injects the secret into the environment" \
+  "$("$K" exec --env SMOKE_DB=/smokens/db/password -- sh -c 'printf %s "$SMOKE_DB"' 2>/dev/null)" "ns-scoped-value"
+assert_exit "exec propagates the child's exit code" 3 \
+  sh -c '"$1" exec --env SMOKE_DB=/smokens/db/password -- sh -c "exit 3" >/dev/null 2>&1' _ "$K"
+
+# restore writes an old version back as a new one (history: one, two, three).
+"$K" restore prod/history --version 1 --force >/dev/null 2>&1 || bad "restore failed"
+assert_eq "restore brought back version 1's value" \
+  "$("$K" get prod/history --raw 2>/dev/null)" "one"
+
+# Audit filters are server-side: an action filter and a denial filter must
+# both find their entries outside the newest page.
+assert_contains "audit --action finds token.create" \
+  "$("$K" audit --action token.create --json 2>/dev/null || true)" "token.create"
+assert_contains "audit --denied finds denials server-side" \
+  "$("$K" audit --denied --json 2>/dev/null || true)" '"outcome": "deny"'
+
+assert_contains "completion prints a bash script" \
+  "$("$K" completion bash 2>/dev/null || true)" "_keyring"
+
+# ---------------------------------------------------------------------------
 # Logout
 # ---------------------------------------------------------------------------
 echo "• logout"

@@ -1,7 +1,12 @@
 # ADR 0010: Authentication, bootstrap, and credential hardening
 
-- **Status:** Accepted
+- **Status:** Accepted (amended by ADR 0013)
 - **Date:** 2026-11-15
+- **Amendment (2026-12-12):** "bounded TTL" now applies to **session**
+  tokens. Named API tokens (ADR 0013) are a second kind with per-token,
+  optionally infinite, lifetimes under explicit operator policy. Hashing,
+  revocation, uniform login failures, rate limiting, and bootstrap-once
+  below are unchanged.
 
 ## Context
 
