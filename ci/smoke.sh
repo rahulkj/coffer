@@ -634,6 +634,7 @@ if [ -n "$API_TOKEN" ]; then ok "tokens create printed a value"; else bad "token
 assert_contains "tokens create warns the value is shown once" "$(cat "$TOK_FILE")" "shown once"
 assert_eq "the token reads inside its namespace" \
   "$(COFFER_TOKEN="$API_TOKEN" "$K" get /smokens/db/password --raw 2>/dev/null)" "ns-scoped-value"
+# shellcheck disable=SC2016
 assert_exit "the read-only token cannot write" 1 \
   sh -c 'printf "%s\n" x | COFFER_TOKEN="$1" "$2" set smokens/db/password --force >/dev/null 2>&1' _ "$API_TOKEN" "$K"
 assert_exit "the token cannot read outside its namespace" 1 \
@@ -661,6 +662,7 @@ assert_exit "a revoked token no longer authenticates" 1 \
 # shellcheck disable=SC2016
 assert_eq "exec injects the secret into the environment" \
   "$("$K" exec --env SMOKE_DB=/smokens/db/password -- sh -c 'printf %s "$SMOKE_DB"' 2>/dev/null)" "ns-scoped-value"
+# shellcheck disable=SC2016
 assert_exit "exec propagates the child's exit code" 3 \
   sh -c '"$1" exec --env SMOKE_DB=/smokens/db/password -- sh -c "exit 3" >/dev/null 2>&1' _ "$K"
 
