@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Coffer Advanced Documentation</title>
+  <meta name="description" content="Advanced Coffer: authorization and namespaces deep-dive, token policy, typed credentials, audit, backup/restore, key rotation, scaling, troubleshooting, and compatibility." />
+  <link rel="stylesheet" href="../css/styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-wrap">
+      <a class="brand" href="../index.html"><span class="brand-mark">C</span><span>Coffer</span></a>
+      <nav aria-label="Primary">
+        <ul>
+          <li><a data-page="index.html" href="../index.html">Home</a></li>
+          <li><a data-page="getting-started.html" href="getting-started.html">Getting Started</a></li>
+          <li><a data-page="keyring.html" href="keyring.html">Keyring</a></li>
+          <li><a data-page="cofferd.html" href="cofferd.html">Cofferd</a></li>
+          <li><a data-page="api.html" href="api.html">API Docs</a></li>
+          <li><a data-page="advanced.html" href="advanced.html">Advanced</a></li>
+          <li><a data-page="architecture.html" href="architecture.html">Architecture</a></li>
+          <li><a data-page="diagrams.html" href="diagrams.html">Diagrams</a></li>
+          <li><a data-page="workflows.html" href="workflows.html">Workflows</a></li>
+          <li><a data-page="comparison.html" href="comparison.html">Comparison</a></li>
+          <li><a data-page="releases.html" href="releases.html">Release Notes</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page">
+    <div class="container">
+      <div class="page-header">
+        <div class="kicker">Deep dives</div>
+        <h1>Advanced</h1>
+        <p class="lead">How authorization really decides, how token policy stays safe at “never expires”, typed-credential internals, audit, backup/restore, scaling operations, troubleshooting, and upgrade compatibility.</p>
+      </div>
+
+      <div class="layout-doc">
+        <aside class="card toc">
+          <h3>On this page</h3>
+          <ul>
+            <li><a href="#authz">Authorization model</a></li>
+            <li><a href="#namespaces">Namespaces deep-dive</a></li>
+            <li><a href="#tokens">Token policy</a></li>
+            <li><a href="#typed">Typed credentials</a></li>
+            <li><a href="#generate">Generate &amp; rotate</a></li>
+            <li><a href="#audit">Audit</a></li>
+            <li><a href="#backup">Backup &amp; restore</a></li>
+            <li><a href="#ops">Operations &amp; scaling</a></li>
+            <li><a href="#troubleshoot">Troubleshooting</a></li>
+            <li><a href="#compat">Compatibility &amp; upgrades</a></li>
+          </ul>
+        </aside>
+
+        <div>
+          <section id="authz" class="card section">
+            <h2>Authorization model</h2>
+            <p>Every secret request passes three gates, narrowest first. A refusal at any gate names the gate — the fix is always one specific command.</p>
+            <div class="table-wrap"><table>
+              <thead><tr><th>Gate</th><th>Rule</th><th>Binds admins?</th></tr></thead>
+              <tbody>
+                <tr><td>1. Token scope</td><td>An API token only touches its namespace, and only in its mode (read token + write = denied)</td><td><strong>Yes</strong> — an admin’s API token is a service credential, not a session</td></tr>
+                <tr><td>2. Prefix grants</td><td>Most-specific (longest) matching grant decides, allow <em>or</em> deny; write implies read; delete follows write; no covering grant = denied</td><td>No (admin bypass)</td></tr>
+                <tr><td>3. Namespace membership</td><td>Registered namespace ⇒ must be a member; <code>reader</code> cannot write; disabled namespace refuses</td><td>No (admin bypass)</td></tr>
+              </tbody>
+            </table></div>
+            <h3>Carve-outs with most-specific-wins</h3>
+<pre><code>keyring users grant alice --grant /services:read,write
+keyring users grant alice --grant /services/api/db:read   # narrower wins for /services/api/db/*
+
+# alice tries to rotate /services/api/db/password:
+#   "grant on /services/api/db does not permit write on /services/api/db/password
+#    for user alice — it is the most specific grant covering that path"</code></pre>
+            <ul class="list-tight">
+              <li>Grants sort longest-prefix-first in the store; the server refuses to guess if that invariant breaks.</li>
+              <li>Denials are audited like allows, and listings are intersected with grants <em>in SQL</em> — never fetch-everything-then-filter.</li>
+              <li>Every non-admin also holds an implicit <code>read,write</code> grant on <code>/users/&lt;name&gt;</code> (disable with <code>COFFER_PERSONAL_NAMESPACE=false</code>); an explicit grant on the same prefix replaces it, so an operator can still narrow a home.</li>
+            </ul>
+          </section>
+
+          <section id="namespaces" class="card section">
+            <h2>Namespaces deep-dive</h2>
+            <ul class="list-tight">
+              <li><strong>Model:</strong> namespace = first path segment, flat, <code>users</code> reserved. Canonical paths never change, so envelope AAD (path-bound) needs no migration — see ADR 0012.</li>
+              <li><strong>Crystallisation:</strong> an unregistered segment is grant-only legacy. A namespace appears via explicit create, on first write, from grants at user-create/patch time, or via boot backfill over existing DBs — memberships are derived from the grants that already existed, so registration never locks anyone out retroactively.</li>
+              <li><strong>Members:</strong> <code>admin</code> manages the namespace; <code>writer</code>/<code>reader</code> are ceilings, not grants — membership alone opens nothing, the grant check still decides prefixes. Adding a member also raises their <code>/&lt;ns&gt;</code> grant to match (never narrows).</li>
+              <li><strong>Delete:</strong> refuses non-empty without <code>?purge=true</code>; purging deletes secrets + versions + memberships, audited as <code>namespace.delete</code>.</li>
+              <li><strong>Rollback:</strong> <code>COFFER_NAMESPACES=false</code> disables enforcement; rows are kept.</li>
+              <li><strong>CLI resolution:</strong> <code>--namespace</code> (before sub-command) &gt; <code>COFFER_NAMESPACE</code> &gt; stored current &gt; legacy root-relative. Absolute paths always win and are never double-prefixed.</li>
+            </ul>
+          </section>
+
+          <section id="tokens" class="card section">
+            <h2>Token policy</h2>
+            <div class="table-wrap"><table>
+              <thead><tr><th></th><th>Session token</th><th>Named API token</th></tr></thead>
+              <tbody>
+                <tr><td>Lifetime</td><td><code>COFFER_TOKEN_TTL</code> (12h default), server-wide</td><td>Per-token: <code>720h</code>, <code>30d</code>, <code>52w</code>, <code>1y</code>… or <strong>never</strong> (default when <code>--ttl</code> omitted)</td></tr>
+                <tr><td>Scope</td><td>Unrestricted (that’s the point of a login)</td><td>One namespace + mode; ≤ minter’s own access</td></tr>
+                <tr><td>Administer</td><td>Yes (if the user is admin)</td><td>Never — no user/namespace/token admin, no minting</td></tr>
+                <tr><td>Revocation</td><td>Logout, password change, disable</td><td>Own revoke by name/id; also dies with grant/user changes</td></tr>
+              </tbody>
+            </table></div>
+            <p>“Never expires” is safe only with its guardrails (ADR 0013): name required, namespace scope required, scope ⊆ creator’s access, session-only mint/revoke, <code>token.create/revoke</code> audit verbs, <code>coffer_tokens_never_expiring</code> metric, and <code>keyring tokens list --never</code> for inventory. Operators can refuse forever tokens (<code>COFFER_ALLOW_NEVER_TOKENS=false</code>) or cap finite ones (<code>COFFER_TOKEN_MAX_TTL</code>). Storage is hash-only; never-expiry is a flag plus a far-future sentinel (the column stays <code>NOT NULL</code> across both dialects). Effective access is re-evaluated per request — revoking a grant cuts the token immediately.</p>
+          </section>
+
+          <section id="typed" class="card section">
+            <h2>Typed credentials</h2>
+            <ul class="list-tight">
+              <li>A type is a <strong>plaintext label + pre-encryption validation</strong>, not a second encryption layer. <code>database</code> with no password is refused at the door (400), before sealing.</li>
+              <li>Aliases normalize on input (<code>db→database</code>, <code>access_key_id→access_key</code>…); untyped writes are inferred (<code>user</code>, <code>certificate</code>, <code>s3</code>/<code>aws</code>, <code>oauth</code>, <code>json</code>, else <code>value</code>) — inference is a label, never a rejection of legacy shapes.</li>
+              <li>In typed mode <code>--field name=value</code> is literal, <code>name=@path</code> reads a file, <code>@@</code> escapes a literal <code>@</code>. Without <code>--type</code>, <code>--field name=path</code> keeps its original file-bundle meaning.</li>
+              <li>Generation: only <code>password</code>/<code>user</code> can be minted (server-side or <code>set --generate</code>); certs/SSH keys need caller-side key material by design.</li>
+              <li>Reading: <code>get --field/--key</code> resolves metadata first, then the type schema, then raw JSON keys — so <code>--field password</code> answers identically on a bare password, a user bundle, and a database credential.</li>
+            </ul>
+          </section>
+
+          <section id="generate" class="card section">
+            <h2>Generate &amp; rotate semantics</h2>
+            <ul class="list-tight">
+              <li><code>POST /secrets/generate</code> takes the path in the <strong>body</strong> — a <code>…/generate</code> sub-path would shadow a real secret literally named <code>/…/generate</code>.</li>
+              <li>Existing value without <code>overwrite</code> → <code>409</code> naming version + last writer; <code>overwrite</code> on a missing path → <code>409</code> too. A command that says “replace” never creates.</li>
+              <li><code>reveal</code> defaults false; when true, a second <code>secret.read</code> audit entry makes “was this ever shown?” answerable. <code>secret.generate</code> (new) vs <code>secret.rotate</code> (replaced) are distinct verbs.</li>
+              <li><code>keyring rotate</code> preserves note/bundle shape; bundles require <code>--local</code> (the server replaces whole values and would drop the username — the CLI refuses instead). Cert rotation re-issues from the stored cert with a <strong>new private key</strong>; <code>--dns</code> replaces SANs so hostnames can be removed; CA-signed bundles need <code>--ca-path</code> rather than silently self-signing.</li>
+            </ul>
+          </section>
+
+          <section id="audit" class="card section">
+            <h2>Audit</h2>
+            <ul class="list-tight">
+              <li>Records actor, action, path, remote address, outcome — <strong>never a value</strong>. Denials are recorded like allows.</li>
+              <li>Verbs: <code>auth.login/logout</code>, <code>secret.read/write/delete/generate/rotate</code>, <code>user.create/update/delete</code>, <code>token.create/revoke</code>, <code>namespace.create/update/delete/member.add/member.remove</code>.</li>
+              <li>Filters are server-side (<code>actor</code>, <code>action</code>, <code>outcome</code>, <code>path</code> prefix, <code>since</code>/<code>until</code>, <code>before</code> cursor): <code>keyring audit --denied --action secret.read</code> searches the whole log, not the newest page.</li>
+              <li>Addresses honor <code>X-Forwarded-For</code> only from <code>COFFER_TRUSTED_PROXIES</code>; otherwise the caller's chosen address can't forge the log or the rate-limit bucket.</li>
+            </ul>
+          </section>
+
+          <section id="backup" class="card section">
+            <h2>Backup &amp; restore</h2>
+            <ul class="list-tight">
+              <li><code>export</code> writes only what your grants cover, confirms naming the count, writes 0600 via <code>--out</code>, and emits <em>only</em> the document on stdout. The document holds exactly <code>path/type/value/note</code> per secret — two exports of an unchanged store are byte-identical (diffable backups).</li>
+              <li><code>import</code> validates the <strong>whole</strong> document first (paths, duplicates, unknown fields, version), supports <code>--dry-run</code>, detects JSON/YAML from content, and writes as N ordinary audited <code>secret.write</code>s. No bulk endpoint exists to bypass grants.</li>
+              <li>Server backup = database + master key together. DB alone is random bytes; key alone is a key. Test restores — especially <code>cofferd rekey</code> drills — before you need them.</li>
+            </ul>
+          </section>
+
+          <section id="ops" class="card section">
+            <h2>Operations &amp; scaling</h2>
+            <h3>Connection pools</h3>
+            <p>Per-replica pools: total ≈ replicas × <code>COFFER_DB_MAX_OPEN_CONNS</code> (default 10) + headroom, against Postgres <code>max_connections</code> (stock 100). Pools grow on demand to the ceiling, recycle on <code>CONN_MAX_LIFETIME</code> (30m), and reap idle connections on <code>CONN_MAX_IDLE_TIME</code> (5m). The boot log prints the ceiling. Approaching the DB limit? Add PgBouncer in transaction-pooling mode (smoke-test it — pooling interacts with prepared statements) instead of raising both ends blindly. SQLite is single-connection by design.</p>
+            <h3>Key rotation drill</h3>
+<pre><code>NEW=$(keyring keygen)
+# restart: COFFER_ACTIVE_KEY_ID=k2, COFFER_MASTER_KEY=$NEW, COFFER_OLD_KEYS="k1=$OLD"
+cofferd rekey --dry-run   # stop the server first; resumable, per-row conditional
+cofferd rekey
+# verify live + --versions reads, then drop k1</code></pre>
+            <h3>Retention</h3>
+            <p>Expired token rows are purged daily after a 30-day grace (recent ones stay as investigation evidence; never-expiring tokens are exempt). Audit grows append-only — plan archival at the infrastructure level if you need hard retention bounds.</p>
+          </section>
+
+          <section id="troubleshoot" class="card section">
+            <h2>Troubleshooting</h2>
+            <div class="table-wrap"><table>
+              <thead><tr><th>Symptom</th><th>First checks</th></tr></thead>
+              <tbody>
+                <tr><td>“not signed in” / login “did not work”</td><td><code>keyring status</code> prints the resolved config path + server; check <code>COFFER_SERVER</code> vs stored server, then <code>keyring whoami</code></td></tr>
+                <tr><td>403 naming a grant</td><td>The message names the deciding grant — widen/narrow that prefix, or <code>keyring users grant …</code>. Remember: most-specific wins, write implies read</td></tr>
+                <tr><td>403 “not a member of namespace”</td><td>Grants allowed it but membership didn’t: <code>keyring namespace members add &lt;ns&gt; &lt;user&gt;</code></td></tr>
+                <tr><td>403 “token is scoped to namespace / read-only”</td><td>You’re presenting an API token outside its scope — <code>keyring whoami</code> shows its namespace+mode; use a session token for admin work</td></tr>
+                <tr><td>401 expired/revoked</td><td>Sessions: <code>keyring login</code> again. API tokens don’t expire unless given a TTL — check <code>keyring tokens list</code> for a revoke you forgot</td></tr>
+                <tr><td>Pod Ready but requests 503</td><td><code>/readyz</code> failing = DB unreachable (liveness stays green by design); check DATABASE_URL, <code>sslmode</code>, and <code>max_connections</code> headroom</td></tr>
+                <tr><td>CrashLoopBackOff at boot</td><td>Read the first log lines: pool env validation (idle/lifetime), master-key format (exactly 32 decoded bytes), or migration errors — schema applies on boot, so the log names the failing statement</td></tr>
+                <tr><td>“invalid path” (exit 2)</td><td>Client-side, before any request: leading <code>/</code> (or a current namespace), no trailing slash, no <code>//</code>/<code>..</code>, alphabet <code>[A-Za-z0-9._]</code></td></tr>
+              </tbody>
+            </table></div>
+          </section>
+
+          <section id="compat" class="card section">
+            <h2>Compatibility &amp; upgrades</h2>
+            <ul class="list-tight">
+              <li><strong>Schema:</strong> additive only (tables/columns with defaults, backfilled memberships). Old and new binaries tolerate each other’s databases (explicit column lists); rolling deploys are safe — except old replicas don’t enforce token scope/namespace, so drain them promptly.</li>
+              <li><strong>API/CLI:</strong> additive fields/endpoints/commands; existing flags, exit codes, and path semantics unchanged. Response JSON gains fields (<code>token_kind</code> on login/<code>/me</code>) — strict unknown-field decoders are the one consumer class to watch.</li>
+              <li><strong>Config:</strong> new fields are optional; older <code>keyring</code> ignores them. Logout keeps your namespace choice.</li>
+              <li><strong>Upgrade order:</strong> server first, then CLI. New <code>tokens</code>/<code>namespace</code> commands against an old server fail cleanly with the server’s error.</li>
+              <li><strong>Decisions:</strong> ADRs 0001–0013 in <code>docs/adr/</code> — amendments supersede, never rewrite history.</li>
+            </ul>
+            <div class="callout">Deliberately out of scope and worth knowing before you build on Coffer: no leases, no transit engine, no dynamic credentials, no bulk endpoint, no web UI. Stronger crypto isolation than namespaces = separate instances (separate DB + master key) per team.</div>
+          </section>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <footer class="footer"><div class="container small">Coffer advanced docs • <a href="https://github.com/rahulkj/coffer" target="_blank" rel="noopener">GitHub</a> • <a href="architecture.html">Architecture &amp; ADRs</a></div></footer>
+  <script src="../js/main.js"></script>
+</body>
+</html>

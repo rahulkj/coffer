@@ -14,7 +14,11 @@
       <nav aria-label="Primary">
         <ul>
           <li><a data-page="index.html" href="index.html">Home</a></li>
+          <li><a data-page="getting-started.html" href="pages/getting-started.html">Getting Started</a></li>
+          <li><a data-page="keyring.html" href="pages/keyring.html">Keyring</a></li>
+          <li><a data-page="cofferd.html" href="pages/cofferd.html">Cofferd</a></li>
           <li><a data-page="api.html" href="pages/api.html">API Docs</a></li>
+          <li><a data-page="advanced.html" href="pages/advanced.html">Advanced</a></li>
           <li><a data-page="architecture.html" href="pages/architecture.html">Architecture</a></li>
           <li><a data-page="diagrams.html" href="pages/diagrams.html">Diagrams</a></li>
           <li><a data-page="workflows.html" href="pages/workflows.html">Workflows</a></li>
@@ -127,18 +131,22 @@ printf 'a-long-secret-value' | ./bin/keyring set api/db/password
           <h2>Documentation map</h2>
           <div class="grid grid-3">
             <div>
-              <h3>Build &amp; use</h3>
+              <h3>Start &amp; reference</h3>
               <ul class="list-tight">
-                <li><a href="pages/api.html">API documentation</a> — endpoints, auth, request/response examples, error model</li>
-                <li><a href="pages/workflows.html">Workflows</a> — login, CRUD, generate/rotate, export/import, admin/audit</li>
-                <li><a href="pages/releases.html">Release notes</a> — versions, highlights, install guidance</li>
+                <li><a href="pages/getting-started.html">Getting started</a> — install, first server, first secret, namespaces, CI tokens</li>
+                <li><a href="pages/keyring.html">Keyring CLI</a> — every command, flags, typed credentials, config/env/exit codes</li>
+                <li><a href="pages/cofferd.html">Cofferd server</a> — env vars, endpoints, storage/crypto, Postgres pools, key rotation</li>
+                <li><a href="pages/api.html">API documentation</a> — endpoints, auth/tokens/namespaces, examples, error model</li>
               </ul>
             </div>
             <div>
-              <h3>Design &amp; decisions</h3>
+              <h3>Go deeper</h3>
               <ul class="list-tight">
+                <li><a href="pages/advanced.html">Advanced</a> — authorization, tenancy, token policy, audit, backup, scaling, troubleshooting, upgrades</li>
+                <li><a href="pages/workflows.html">Workflows</a> — login, CRUD, generate/rotate, export/import, admin/audit, CI/CD</li>
+                <li><a href="pages/releases.html">Release notes</a> — versions, highlights, install guidance</li>
                 <li><a href="pages/architecture.html">Architecture documents</a> — components, data plane, security model, ADR summaries</li>
-                <li><a href="pages/diagrams.html">Sequence &amp; system diagrams</a> — login, read/write, generate, deploy flows</li>
+                <li><a href="pages/diagrams.html">Sequence &amp; system diagrams</a> — login, read/write, generate, tokens, deploy flows</li>
               </ul>
             </div>
             <div>

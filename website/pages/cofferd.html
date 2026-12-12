@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Cofferd Server Reference</title>
+  <meta name="description" content="Complete cofferd reference: subcommands, every environment variable, endpoints, storage and envelope encryption, Postgres pools, key rotation, health and metrics." />
+  <link rel="stylesheet" href="../css/styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-wrap">
+      <a class="brand" href="../index.html"><span class="brand-mark">C</span><span>Coffer</span></a>
+      <nav aria-label="Primary">
+        <ul>
+          <li><a data-page="index.html" href="../index.html">Home</a></li>
+          <li><a data-page="getting-started.html" href="getting-started.html">Getting Started</a></li>
+          <li><a data-page="keyring.html" href="keyring.html">Keyring</a></li>
+          <li><a data-page="cofferd.html" href="cofferd.html">Cofferd</a></li>
+          <li><a data-page="api.html" href="api.html">API Docs</a></li>
+          <li><a data-page="advanced.html" href="advanced.html">Advanced</a></li>
+          <li><a data-page="architecture.html" href="architecture.html">Architecture</a></li>
+          <li><a data-page="diagrams.html" href="diagrams.html">Diagrams</a></li>
+          <li><a data-page="workflows.html" href="workflows.html">Workflows</a></li>
+          <li><a data-page="comparison.html" href="comparison.html">Comparison</a></li>
+          <li><a data-page="releases.html" href="releases.html">Release Notes</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page">
+    <div class="container">
+      <div class="page-header">
+        <div class="kicker">Server reference</div>
+        <h1>Cofferd</h1>
+        <p class="lead">The Go HTTP server: one binary, configuration entirely from the environment, schema self-applied on boot over Postgres or SQLite. Endpoint details live in the <a href="api.html">API documentation</a>.</p>
+      </div>
+
+      <div class="layout-doc">
+        <aside class="card toc">
+          <h3>On this page</h3>
+          <ul>
+            <li><a href="#subcommands">Subcommands</a></li>
+            <li><a href="#env">Environment</a></li>
+            <li><a href="#endpoints">Endpoints</a></li>
+            <li><a href="#storage">Storage &amp; crypto</a></li>
+            <li><a href="#postgres">Postgres &amp; pools</a></li>
+            <li><a href="#rotation">Key rotation</a></li>
+            <li><a href="#health">Health &amp; metrics</a></li>
+          </ul>
+        </aside>
+
+        <div>
+          <section id="subcommands" class="card section">
+            <h2>Subcommands</h2>
+            <div class="table-wrap"><table>
+              <thead><tr><th>Invocation</th><th>What it does</th></tr></thead>
+              <tbody>
+                <tr><td><code>cofferd</code></td><td>Run the server (graceful SIGTERM shutdown)</td></tr>
+                <tr><td><code>cofferd healthcheck</code></td><td>Probe a running server, exit 0/1 — for the scratch image’s <code>HEALTHCHECK</code> (no shell/curl in the image); target from <code>COFFER_HEALTH_URL</code> or derived from <code>COFFER_LISTEN</code></td></tr>
+                <tr><td><code>cofferd rekey [--dry-run]</code></td><td>Offline: rewrap every DEK (live rows and version history) under the active key so a retired key can be dropped. Resumable, per-row conditional</td></tr>
+                <tr><td><code>cofferd -version</code> / <code>-h</code></td><td>Print version / usage (all env vars)</td></tr>
+              </tbody>
+            </table></div>
+          </section>
+
+          <section id="env" class="card section">
+            <h2>Environment</h2>
+            <div class="table-wrap"><table>
+              <thead><tr><th>Variable</th><th>Default</th><th>Meaning</th></tr></thead>
+              <tbody>
+                <tr><td><code>COFFER_LISTEN</code></td><td><code>:8080</code></td><td>Listen address</td></tr>
+                <tr><td><code>COFFER_DB_DRIVER</code></td><td><code>sqlite</code></td><td><code>postgres</code> or <code>sqlite</code></td></tr>
+                <tr><td><code>DATABASE_URL</code></td><td>—</td><td>Required for Postgres (use <code>sslmode=require</code>)</td></tr>
+                <tr><td><code>COFFER_DB_MAX_OPEN_CONNS</code></td><td><code>10</code></td><td>Pool ceiling <em>per replica</em> — total is replicas × this; check <code>max_connections</code> first</td></tr>
+                <tr><td><code>COFFER_DB_MAX_IDLE_CONNS</code></td><td><code>5</code></td><td>Idle connections per replica (clamped to max-open)</td></tr>
+                <tr><td><code>COFFER_DB_CONN_MAX_LIFETIME</code></td><td><code>30m</code></td><td>Recycle pooled connections after this long (<code>0</code> = never)</td></tr>
+                <tr><td><code>COFFER_DB_CONN_MAX_IDLE_TIME</code></td><td><code>5m</code></td><td>Close idle pooled connections after this long (<code>0</code> = never)</td></tr>
+                <tr><td><code>COFFER_SQLITE_PATH</code></td><td><code>./coffer.db</code></td><td>SQLite file (WAL; 0600 files in a 0700 directory)</td></tr>
+                <tr><td><code>COFFER_MASTER_KEY</code></td><td><code>REQUIRED</code></td><td>Base64 of exactly 32 bytes; never stored, never zero</td></tr>
+                <tr><td><code>COFFER_ACTIVE_KEY_ID</code></td><td><code>k1</code></td><td>Id the active key is stored under</td></tr>
+                <tr><td><code>COFFER_OLD_KEYS</code></td><td>—</td><td>Retired keys <code>id=base64,…</code> — decrypt-only</td></tr>
+                <tr><td><code>COFFER_TOKEN_TTL</code></td><td><code>12h</code></td><td>Login <strong>session</strong> token lifetime</td></tr>
+                <tr><td><code>COFFER_ALLOW_NEVER_TOKENS</code></td><td><code>true</code></td><td><code>false</code> refuses never-expiring API tokens</td></tr>
+                <tr><td><code>COFFER_TOKEN_MAX_TTL</code></td><td>—</td><td>Longest finite API-token lifetime, e.g. <code>8760h</code>/<code>365d</code></td></tr>
+                <tr><td><code>COFFER_NAMESPACES</code></td><td><code>true</code></td><td><code>false</code> disables namespace membership enforcement (rollback)</td></tr>
+                <tr><td><code>COFFER_ADMIN_USERNAME</code></td><td><code>admin</code></td><td>Bootstrap admin name</td></tr>
+                <tr><td><code>COFFER_ADMIN_PASSWORD</code></td><td>generated</td><td>Used <strong>only</strong> when the users table is empty (printed once if generated)</td></tr>
+                <tr><td><code>COFFER_PERSONAL_NAMESPACE</code></td><td><code>true</code></td><td><code>false</code> disables the implicit <code>/users/&lt;name&gt;</code> grant</td></tr>
+                <tr><td><code>COFFER_TRUSTED_PROXIES</code></td><td>—</td><td>CIDRs allowed to set <code>X-Forwarded-For</code>; unset trusts none</td></tr>
+                <tr><td><code>COFFER_METRICS_TOKEN</code></td><td>—</td><td>Bearer token for <code>GET /metrics</code>; unset = admin session only</td></tr>
+                <tr><td><code>COFFER_LOGIN_RATE</code></td><td><code>10</code></td><td>Login attempts per minute per client address</td></tr>
+                <tr><td><code>COFFER_LOG_LEVEL</code></td><td><code>info</code></td><td><code>debug|info|warn|error</code> (structured JSON logs)</td></tr>
+                <tr><td><code>COFFER_HEALTH_URL</code></td><td>—</td><td>Target for <code>cofferd healthcheck</code></td></tr>
+              </tbody>
+            </table></div>
+          </section>
+
+          <section id="endpoints" class="card section">
+            <h2>Endpoints (summary)</h2>
+            <div class="table-wrap"><table>
+              <thead><tr><th>Route</th><th>Purpose</th></tr></thead>
+              <tbody>
+                <tr><td><code>POST /api/v1/auth/login</code></td><td>Password → session token (rate-limited, uniform failures)</td></tr>
+                <tr><td><code>POST /api/v1/auth/logout</code>, <code>GET /api/v1/auth/me</code></td><td>Revoke presented token; identity + grants + token scope + memberships</td></tr>
+                <tr><td><code>POST /api/v1/auth/tokens</code>, <code>GET/DELETE …/tokens[/{id}]</code></td><td>Named API tokens (session-only mint/revoke; value shown once)</td></tr>
+                <tr><td><code>GET/PUT/DELETE /api/v1/secrets/{path}</code></td><td>Read/write/delete; <code>?versions=N</code> reads history; <code>GET /api/v1/secrets?prefix=&amp;type=</code> lists</td></tr>
+                <tr><td><code>POST /api/v1/secrets/generate</code></td><td>Server-side mint (path in body; reveal off by default)</td></tr>
+                <tr><td><code>GET/POST/PATCH/DELETE /api/v1/namespaces…</code></td><td>Registry, description/disabled, members</td></tr>
+                <tr><td><code>GET/POST/PATCH/DELETE /api/v1/users…</code></td><td>Admin user management (last-admin guarded)</td></tr>
+                <tr><td><code>GET /api/v1/audit</code></td><td>Admin audit log with server-side filters</td></tr>
+                <tr><td><code>GET /healthz</code> <code>/readyz</code> <code>/docs</code> <code>/metrics</code></td><td>Liveness (no DB), readiness (pings DB), embedded API doc, Prometheus</td></tr>
+              </tbody>
+            </table></div>
+            <p class="small">Full request/response shapes, status codes, and cURL examples: <a href="api.html">API documentation</a> (also served live at <code>GET /docs</code>).</p>
+          </section>
+
+          <section id="storage" class="card section">
+            <h2>Storage &amp; envelope encryption</h2>
+            <pre><code>master key ──wraps──► per-secret DEK ──encrypts──► payload   (AES-256-GCM both layers, path as AAD)</code></pre>
+            <ul class="list-tight">
+              <li>Each secret: own random 32-byte DEK, wrapped under a master key, payload sealed with the DEK. DB stores <code>wrapped_dek</code>, <code>nonce</code>, <code>ct</code>… ciphertext, <code>key_id</code>, <code>path</code> (also the AAD — moved ciphertext fails to open), plaintext <code>type</code> label + metadata only.</li>
+              <li>Every write appends a <code>secret_versions</code> history row in the same transaction; deleting a path deletes its history.</li>
+              <li>One SQL layer for Postgres + SQLite (<code>?</code> placeholders rebound per dialect; RFC3339 text timestamps; 0/1 booleans). Schema self-applies on every boot — no migration job, rolling deploys safe.</li>
+              <li>Passwords: Argon2id (64 MiB), NIST-style: length + blocklist + structural checks, no composition rules. Tokens: SHA-256 at rest.</li>
+            </ul>
+          </section>
+
+          <section id="postgres" class="card section">
+            <h2>Postgres &amp; connection pools</h2>
+<pre><code>CREATE USER coffer WITH PASSWORD 'change-me';
+CREATE DATABASE coffer OWNER coffer;
+export DATABASE_URL='postgres://coffer:change-me@db-host:5432/coffer?sslmode=require'</code></pre>
+            <ul class="list-tight">
+              <li><strong>Pools scale per replica:</strong> total connections ≈ replicas × <code>COFFER_DB_MAX_OPEN_CONNS</code> + headroom. Stock Postgres allows 100 — default 2 × 10 leaves ample room. The boot log prints <code>database pool … max_open_conns_per_replica</code>.</li>
+              <li>Connections grow on demand to the ceiling, recycle after <code>CONN_MAX_LIFETIME</code>, and idle ones close after <code>CONN_MAX_IDLE_TIME</code>.</li>
+              <li>When replicas × pool approaches <code>max_connections</code>, prefer PgBouncer (transaction pooling) over raising both — smoke-test that path first (pooling modes interact with prepared statements).</li>
+              <li>SQLite is single-connection by design (one writer) — local/dev only; Postgres wherever concurrent load matters.</li>
+            </ul>
+          </section>
+
+          <section id="rotation" class="card section">
+            <h2>Master-key rotation</h2>
+<pre><code>NEW=$(keyring keygen)
+# 1. restart with new key active, old key decrypt-only:
+export COFFER_ACTIVE_KEY_ID=k2 COFFER_MASTER_KEY="$NEW" COFFER_OLD_KEYS="k1=$OLD"
+# 2. stop the server, rewrap every DEK (live + history), resumable:
+cofferd rekey --dry-run
+cofferd rekey
+# 3. verify reads incl. --versions, then drop k1 from COFFER_OLD_KEYS</code></pre>
+            <p class="small muted">Rewrap touches only the ~60-byte wrapped DEK per row. Never re-encrypts payloads.</p>
+          </section>
+
+          <section id="health" class="card section">
+            <h2>Health &amp; metrics</h2>
+            <div class="kv">
+              <div><code>GET /healthz</code></div><div>Liveness — does <strong>not</strong> touch the database (a DB blip drains traffic, never restarts pods).</div>
+              <div><code>GET /readyz</code></div><div>Readiness — pings the database; <code>503</code> while unreachable, generic body (driver detail only in server log).</div>
+              <div><code>GET /metrics</code></div><div>Prometheus text; admin session or <code>COFFER_METRICS_TOKEN</code>. Series include requests/durations (route-pattern labels only), logins, secret ops, DB-ready, audit failures, uptime, build info, and <code>coffer_tokens_never_expiring</code>.</div>
+              <div><code>GET /docs</code></div><div>The embedded API reference (unauthenticated by design).</div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <footer class="footer"><div class="container small">Cofferd server reference • <a href="https://github.com/rahulkj/coffer" target="_blank" rel="noopener">GitHub</a> • <a href="api.html">API docs</a></div></footer>
+  <script src="../js/main.js"></script>
+</body>
+</html>

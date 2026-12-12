@@ -25,6 +25,10 @@ ci/run-actions-locally.sh
 # and release/install snippets derived from repository documentation.
 website/pages/api.html
 website/pages/releases.html
+website/pages/getting-started.html
+website/pages/keyring.html
+website/pages/cofferd.html
+website/pages/advanced.html
 website/README.md
 
 # Test and smoke fixtures use fixed fake passwords/tokens, generated or static

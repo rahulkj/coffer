@@ -1,0 +1,42 @@
+# GitHub Pages: publish website/ as the project site at
+# https://rahulkj.github.io/coffer/
+#
+# Pages must be enabled with "GitHub Actions" as the source (repo Settings →
+# Pages, or: gh api -X POST repos/rahulkj/coffer/pages -f build_type=workflow).
+# This workflow only runs on main when the site itself changes, plus manual
+# dispatch — a docs-only publish never rebuilds images or releases.
+
+name: Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "website/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# One live publish at a time; never cancel a deploy halfway through.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: website
+      - id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Keyring CLI Reference</title>
+  <meta name="description" content="Complete keyring command reference: sessions, secrets, namespaces, tokens, generation, export/import, admin, flags, env vars, and exit codes." />
+  <link rel="stylesheet" href="../css/styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-wrap">
+      <a class="brand" href="../index.html"><span class="brand-mark">C</span><span>Coffer</span></a>
+      <nav aria-label="Primary">
+        <ul>
+          <li><a data-page="index.html" href="../index.html">Home</a></li>
+          <li><a data-page="getting-started.html" href="getting-started.html">Getting Started</a></li>
+          <li><a data-page="keyring.html" href="keyring.html">Keyring</a></li>
+          <li><a data-page="cofferd.html" href="cofferd.html">Cofferd</a></li>
+          <li><a data-page="api.html" href="api.html">API Docs</a></li>
+          <li><a data-page="advanced.html" href="advanced.html">Advanced</a></li>
+          <li><a data-page="architecture.html" href="architecture.html">Architecture</a></li>
+          <li><a data-page="diagrams.html" href="diagrams.html">Diagrams</a></li>
+          <li><a data-page="workflows.html" href="workflows.html">Workflows</a></li>
+          <li><a data-page="comparison.html" href="comparison.html">Comparison</a></li>
+          <li><a data-page="releases.html" href="releases.html">Release Notes</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page">
+    <div class="container">
+      <div class="page-header">
+        <div class="kicker">CLI reference</div>
+        <h1>Keyring</h1>
+        <p class="lead">Every <code>keyring</code> command. Secrets go to stdout, commentary to stderr, errors as <code>error: …</code> — so <code>keyring get … --raw &gt; file</code> captures exactly the secret. Exit codes: <code>0</code> ok, <code>1</code> refused by the server, <code>2</code> usage error decided before any request.</p>
+      </div>
+
+      <div class="layout-doc">
+        <aside class="card toc">
+          <h3>On this page</h3>
+          <ul>
+            <li><a href="#sessions">Sessions</a></li>
+            <li><a href="#secrets">Secrets</a></li>
+            <li><a href="#namespaces">Namespaces</a></li>
+            <li><a href="#tokens">API tokens</a></li>
+            <li><a href="#flags">Flags &amp; aliases</a></li>
+            <li><a href="#typed">Typed credentials</a></li>
+            <li><a href="#admin">Administration</a></li>
+            <li><a href="#config">Config, env &amp; exit codes</a></li>
+          </ul>
+        </aside>
+
+        <div>
+          <section id="sessions" class="card section">
+            <h2>Sessions</h2>
+            <div class="table-wrap"><table>
+              <thead><tr><th>Command</th><th>What it does</th><th>Key flags</th></tr></thead>
+              <tbody>
+                <tr><td><code>login</code></td><td>Authenticate and store a session token (server-side, 12h default TTL)</td><td><code>--server/-s</code>, <code>--user/-u</code>, <code>--password/-p</code> (prefer <code>COFFER_PASSWORD</code>), <code>--wait/-w</code></td></tr>
+                <tr><td><code>logout</code></td><td>Revoke the session on the server, then forget it locally</td><td><code>--keep-server/-k</code> forget locally only</td></tr>
+                <tr><td><code>whoami</code></td><td>Identity, role, grants, home, current namespace, token kind/scope</td><td><code>--json</code></td></tr>
+                <tr><td><code>status</code></td><td>Health/readiness, resolved config path, session state (works signed out)</td><td><code>--json</code></td></tr>
+                <tr><td><code>metrics</code></td><td>Print Prometheus metrics (admin session or <code>COFFER_METRICS_TOKEN</code>)</td><td>—</td></tr>
+                <tr><td><code>keygen</code></td><td>Generate a 32-byte master key</td><td><code>--env/-e</code> prints export lines</td></tr>
+                <tr><td><code>passgen</code></td><td>Generate a password/token — offline by default; <code>--store</code> mints <em>server-side</em> (value never sent or returned unless <code>--show</code>)</td><td><code>--length/-L</code>, <code>--alphabet</code>, <code>--symbols</code>, <code>--store</code>, <code>--username/-u</code>, <code>--local</code>, <code>--force</code></td></tr>
+                <tr><td><code>certgen</code></td><td>Self-signed or CA-signed certificate bundle; key generated locally, never sent</td><td><code>--cn</code>, <code>--dns</code>, <code>--ip</code>, <code>--days</code>, <code>--store</code>, <code>--ca-path</code>, <code>--ca-cert/--ca-key</code>, <code>--out-cert/--out-key</code></td></tr>
+                <tr><td><code>completion</code></td><td>Print shell completion (bash/zsh/fish)</td><td>positional shell name</td></tr>
+              </tbody>
+            </table></div>
+          </section>
+
+          <section id="secrets" class="card section">
+            <h2>Secrets</h2>
+            <div class="table-wrap"><table>
+              <thead><tr><th>Command</th><th>What it does</th><th>Key flags</th></tr></thead>
+              <tbody>
+                <tr><td><code>set &lt;path&gt;</code></td><td>Save a secret. Value from exactly one source: stdin (default), <code>--value</code>, <code>--file</code>, <code>--field name=path…</code>, <code>--username/--password</code>, <code>--password</code> alone, or <code>--generate</code></td><td><code>--type/-t</code>, <code>--note/-n</code>, <code>--force/-y</code> (overwrite confirm), <code>--length/-L</code> + <code>--alphabet</code> with <code>--generate</code></td></tr>
+                <tr><td><code>get &lt;path&gt;</code></td><td>Fetch a secret (value → stdout, footer → stderr)</td><td><code>--raw/-r</code> (no trailing newline), <code>--field/-f</code> / <code>--key/-k</code> (one field), <code>--quiet/-q</code>, <code>--versions N</code></td></tr>
+                <tr><td><code>rm &lt;path&gt;</code></td><td>Delete a secret and its history</td><td><code>--force/-y</code>, <code>--if-exists/-e</code> (exit 0 when already gone)</td></tr>
+                <tr><td><code>ls [prefix]</code></td><td>List metadata of readable secrets (values never shown)</td><td><code>--prefix/-P</code>, <code>--recursive/-r</code>, <code>--long/-l</code>, <code>--type/-t</code></td></tr>
+                <tr><td><code>find [prefix]</code></td><td>Paths only, one per line — for scripts and loops</td><td><code>--path/-p</code>, <code>--type/-t</code>, <code>--name</code>, <code>--quiet/-q</code></td></tr>
+                <tr><td><code>rotate &lt;path&gt;</code></td><td>Replace the value at an existing path, keeping note/bundle shape/cert params; refuses missing paths</td><td><code>--kind password|cert</code>, <code>--length/-L</code>, <code>--show</code>, <code>--local</code> (required for bundles), cert overrides (<code>--dns</code> replaces SANs)</td></tr>
+                <tr><td><code>restore &lt;path&gt;</code></td><td>Write an earlier version back as a <em>new</em> version (history preserved)</td><td><code>--version N</code> (required), <code>--force/-y</code></td></tr>
+                <tr><td><code>exec</code></td><td>Run a command with secrets in its environment; child’s exit code propagated unchanged</td><td><code>--env/-e NAME=path</code> (repeatable)</td></tr>
+                <tr><td><code>export [prefix]</code></td><td>Every readable secret → one JSON/YAML document (0600 with <code>--out</code>); confirms naming the count, refuses without TTY unless forced</td><td><code>--prefix/-P</code>, <code>--format</code>, <code>--out/-o</code>, <code>--force/-y</code></td></tr>
+                <tr><td><code>import</code></td><td>Write a document back as N ordinary authorized writes; whole document validated before any write</td><td><code>--file/-i</code>, <code>--format</code>, <code>--dry-run</code>, <code>--force/-y</code></td></tr>
+              </tbody>
+            </table></div>
+            <div class="callout warn">Export is plaintext and holds every secret you can read — treat the file as a live credential. There is deliberately no bulk endpoint server-side.</div>
+<pre><code>keyring exec --env DB_PASS=/prod/db/password -- ./deploy.sh
+keyring exec --env TOKEN=api/token -- sh -c 'curl -H "Authorization: Bearer $TOKEN" …'
+keyring restore /prod/db/password --version 3 --force
+keyring get /prod/db/password --versions 5 --quiet</code></pre>
+          </section>
+
+          <section id="namespaces" class="card section">
+            <h2>Namespaces</h2>
+            <p>Relative paths resolve under the current namespace (precedence: <code>--namespace</code> before the sub-command → <code>COFFER_NAMESPACE</code> → stored current → legacy root-relative). Absolute paths are never rewritten.</p>
+            <div class="table-wrap"><table>
+              <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+              <tbody>
+                <tr><td><code>namespace use &lt;name|none|-&gt;</code></td><td>Set/clear/go-back the local current namespace (no server round trip)</td></tr>
+                <tr><td><code>namespace list</code></td><td>Registered namespaces, your role, secret counts, current marker</td></tr>
+                <tr><td><code>namespace create &lt;name&gt;</code></td><td>Register a namespace (admin); creator becomes namespace admin</td></tr>
+                <tr><td><code>namespace show &lt;name&gt;</code></td><td>Details + members table</td></tr>
+                <tr><td><code>namespace delete &lt;name&gt;</code></td><td>Delete (admin); <code>--purge</code> also deletes its secrets, <code>--force</code> skips confirm</td></tr>
+                <tr><td><code>namespace members add/remove/list</code></td><td>Membership management (<code>--role reader|writer|admin</code>); adding also raises the member’s grant to match</td></tr>
+              </tbody>
+            </table></div>
+          </section>
+
+          <section id="tokens" class="card section">
+            <h2>API tokens</h2>
+            <div class="table-wrap"><table>
+              <thead><tr><th>Command</th><th>What it does</th><th>Key flags</th></tr></thead>
+              <tbody>
+                <tr><td><code>tokens create</code></td><td>Mint a named token scoped to one namespace+mode. Value shown <strong>once</strong>. Only a password session may mint. <strong>Default TTL: never expires</strong></td><td><code>--name</code> (required), <code>--namespace</code> (default: current), <code>--mode read|write</code> (default read), <code>--ttl 720h|30d|52w|1y|never</code>, <code>--out/-o</code> (0600 file)</td></tr>
+                <tr><td><code>tokens list</code></td><td>Your tokens (sessions included): kind, namespace, mode, expiry, last used</td><td><code>--namespace</code>, <code>--never</code></td></tr>
+                <tr><td><code>tokens show &lt;name|id&gt;</code></td><td>One token in detail (never the value)</td><td>—</td></tr>
+                <tr><td><code>tokens revoke &lt;name|id&gt;</code></td><td>Revoke immediately; idempotent</td><td><code>--force/-y</code></td></tr>
+              </tbody>
+            </table></div>
+<pre><code>COFFER_TOKEN='&lt;value&gt;' keyring get db/password --raw   # the CI form</code></pre>
+            <p class="small muted">API tokens authenticate as their creator, intersected with namespace+mode, and can never administer or mint. Login sessions are separate and stay <code>COFFER_TOKEN_TTL</code>-bounded. See <a href="advanced.html">Advanced → Tokens</a>.</p>
+          </section>
+
+          <section id="flags" class="card section">
+            <h2>Flags &amp; aliases</h2>
+            <p>Global flags work before or after the sub-command: <code>--json/-j</code>, <code>--server</code> (URL), <code>--no-color/-C</code>, <code>--version</code>. <code>--namespace</code> is global only <em>before</em> the sub-command (after it, the name belongs to the command — e.g. <code>tokens create --namespace</code>). Most per-command flags have short aliases (<code>-r</code> raw/recursive, <code>-f</code> field/force, <code>-y</code> force, <code>-e</code> env/enable/if-exists…) — the mapping is context-dependent by command; run <code>keyring &lt;command&gt; --help</code> for the exact set. <code>passgen</code>, <code>rotate</code>, <code>certgen</code>, <code>export</code>/<code>import</code> intentionally carry only the aliases scripts type.</p>
+            <div class="callout">A path segment is letters, digits, <code>.</code> and <code>_</code> only — <code>- @ + :</code> are refused client-side (exit 2). <code>:</code> is the grant separator (<code>/prefix:read,write</code>), which is exactly why it cannot appear in a path.</div>
+          </section>
+
+          <section id="typed" class="card section">
+            <h2>Typed credentials</h2>
+            <p><code>--type</code> is a validated label on the same one-string value: the server checks required fields <em>before</em> encryption, and <code>ls --type</code>/<code>find --type</code> filter without decrypting.</p>
+            <div class="table-wrap"><table>
+              <thead><tr><th>Type</th><th>Fields</th></tr></thead>
+              <tbody>
+                <tr><td><code>value</code> / <code>password</code></td><td>bare string (<code>value</code> / <code>password</code>)</td></tr>
+                <tr><td><code>user</code></td><td><code>username</code>, <code>password</code></td></tr>
+                <tr><td><code>json</code> / <code>credential</code></td><td>any top-level keys via <code>--key</code></td></tr>
+                <tr><td><code>certificate</code></td><td><code>cert</code>, <code>key</code>, <code>ca</code> (any subset)</td></tr>
+                <tr><td><code>database</code> / <code>redis</code></td><td><code>url</code>/<code>host</code>, <code>port</code>, <code>database</code>, <code>username</code>, <code>password</code>, …</td></tr>
+                <tr><td><code>s3</code> / <code>aws</code> / <code>gcp</code> / <code>azure</code></td><td>cloud keys, endpoints, regions</td></tr>
+                <tr><td><code>ssh</code> / <code>rsa</code></td><td><code>private_key</code>, <code>public_key</code>, fingerprint</td></tr>
+                <tr><td><code>registry</code>, <code>smtp</code>, <code>ldap</code>, <code>kafka</code>, <code>oauth</code>, <code>webhook</code></td><td>service-specific required fields (see <code>keyring set --help</code>)</td></tr>
+              </tbody>
+            </table></div>
+<pre><code>keyring set /prod/db --type database --url 'postgres://app@db/app' --username app --password 'db-pass'
+keyring get /prod/db --key password
+# untyped bundles still work: one JSON object of named files
+keyring set /prod/tls --field cert=cert.pem --field key=key.pem
+keyring get /prod/tls --field cert</code></pre>
+          </section>
+
+          <section id="admin" class="card section">
+            <h2>Administration</h2>
+            <div class="table-wrap"><table>
+              <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+              <tbody>
+                <tr><td><code>users [list]</code></td><td>List users and grant counts (admin)</td></tr>
+                <tr><td><code>users create &lt;name&gt;</code></td><td>Create account — <code>--role admin|user</code>, <code>--password</code> or prompt, repeatable <code>--grant /prefix:read,write</code></td></tr>
+                <tr><td><code>users show/update/delete &lt;name&gt;</code></td><td>Inspect; change password (revokes sessions), role, enable/disable, grants; delete (last-admin guarded)</td></tr>
+                <tr><td><code>users grant &lt;name&gt; [&lt;prefix&gt;:modes …]</code></td><td>Replace the whole grant set (no specs = cleared)</td></tr>
+                <tr><td><code>audit</code></td><td>Access log — who did what, to which path, allow/deny. Values never recorded</td></tr>
+                <tr><td><code>metrics</code></td><td>Prometheus exposition (admin session or <code>COFFER_METRICS_TOKEN</code>)</td></tr>
+              </tbody>
+            </table></div>
+<pre><code>keyring audit --limit 50 --actor alice --denied --json
+keyring audit --action token.create --path /prod --since 2026-12-01T00:00:00Z
+keyring audit -f     # follow</code></pre>
+          </section>
+
+          <section id="config" class="card section">
+            <h2>Config, env &amp; exit codes</h2>
+            <div class="kv">
+              <div>Config file</div><div><code>$HOME/.coffer/config.json</code> (dir 0700, file 0600) — holds server, token, identity, current namespace. Legacy XDG path is still read as a fallback.</div>
+              <div>Env wins</div><div><code>COFFER_SERVER</code>, <code>COFFER_TOKEN</code>, <code>COFFER_NAMESPACE</code> override the file — CI never edits config.</div>
+              <div>Never prompts</div><div>With non-TTY stdin the CLI refuses with the flag/env that fixes it, rather than hanging.</div>
+            </div>
+            <div class="table-wrap"><table>
+              <thead><tr><th>Variable</th><th>Meaning</th></tr></thead>
+              <tbody>
+                <tr><td><code>COFFER_SERVER</code> / <code>COFFER_URL</code></td><td>Server URL (overrides config)</td></tr>
+                <tr><td><code>COFFER_TOKEN</code></td><td>Bearer token instead of logging in (session or API token)</td></tr>
+                <tr><td><code>COFFER_NAMESPACE</code></td><td>Current namespace for relative paths</td></tr>
+                <tr><td><code>COFFER_USERNAME</code> / <code>COFFER_PASSWORD</code></td><td>Login without prompting</td></tr>
+                <tr><td><code>COFFER_METRICS_TOKEN</code></td><td>Scrape token for <code>keyring metrics</code></td></tr>
+                <tr><td><code>COFFER_CONFIG</code></td><td>Alternate config file path</td></tr>
+                <tr><td><code>COFFER_JSON=1</code>, <code>COFFER_INSECURE=1</code>, <code>NO_COLOR=1</code></td><td>JSON output; skip TLS verification (lab only); no color</td></tr>
+              </tbody>
+            </table></div>
+            <div class="table-wrap"><table>
+              <thead><tr><th>Exit code</th><th>Meaning</th></tr></thead>
+              <tbody>
+                <tr><td><code>0</code></td><td>Success (<code>exec</code> propagates the child’s code instead)</td></tr>
+                <tr><td><code>1</code></td><td>Refused — server said no (403/404/409…)</td></tr>
+                <tr><td><code>2</code></td><td>Usage — bad flag/path, missing confirmation (decided locally)</td></tr>
+              </tbody>
+            </table></div>
+          </section>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <footer class="footer"><div class="container small">Keyring CLI reference • <a href="https://github.com/rahulkj/coffer" target="_blank" rel="noopener">GitHub</a> • <a href="https://github.com/rahulkj/coffer/blob/main/README.md" target="_blank" rel="noopener">README (source)</a></div></footer>
+  <script src="../js/main.js"></script>
+</body>
+</html>

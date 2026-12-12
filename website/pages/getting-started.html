@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Getting Started with Coffer</title>
+  <meta name="description" content="Install Coffer, run cofferd, log in with keyring, and store your first secret — then namespaces and CI tokens." />
+  <link rel="stylesheet" href="../css/styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-wrap">
+      <a class="brand" href="../index.html"><span class="brand-mark">C</span><span>Coffer</span></a>
+      <nav aria-label="Primary">
+        <ul>
+          <li><a data-page="index.html" href="../index.html">Home</a></li>
+          <li><a data-page="getting-started.html" href="getting-started.html">Getting Started</a></li>
+          <li><a data-page="keyring.html" href="keyring.html">Keyring</a></li>
+          <li><a data-page="cofferd.html" href="cofferd.html">Cofferd</a></li>
+          <li><a data-page="api.html" href="api.html">API Docs</a></li>
+          <li><a data-page="advanced.html" href="advanced.html">Advanced</a></li>
+          <li><a data-page="architecture.html" href="architecture.html">Architecture</a></li>
+          <li><a data-page="diagrams.html" href="diagrams.html">Diagrams</a></li>
+          <li><a data-page="workflows.html" href="workflows.html">Workflows</a></li>
+          <li><a data-page="comparison.html" href="comparison.html">Comparison</a></li>
+          <li><a data-page="releases.html" href="releases.html">Release Notes</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page">
+    <div class="container">
+      <div class="page-header">
+        <div class="kicker">Start here</div>
+        <h1>Getting Started</h1>
+        <p class="lead">Install both binaries, boot a server in seconds (SQLite — no Postgres needed), and store your first secret. Then make it yours with namespaces and a token for automation.</p>
+      </div>
+
+      <section class="card section">
+        <h2>1. Install</h2>
+        <div class="grid grid-2">
+          <div>
+            <h3>Homebrew (tap required)</h3>
+<pre><code>brew tap-new rahulkj/coffer
+cp Formula/coffer.rb "$(brew --repository rahulkj/coffer)/Formula/"
+brew install rahulkj/coffer   # installs keyring + cofferd</code></pre>
+            <p class="small muted">Homebrew 7 no longer installs formulae from a URL — a tap is required. Full notes in the repo <code>README.md</code>.</p>
+          </div>
+          <div>
+            <h3>Direct download / from source</h3>
+<pre><code># Download (verify BEFORE extracting — this is a credentials tool)
+gh release download v1.3.1 \
+  --pattern coffer_1.3.1_darwin_arm64.tar.gz --pattern SHA256SUMS
+shasum -a 256 -c SHA256SUMS --ignore-missing   # prints: OK
+tar xzf coffer_1.3.1_darwin_arm64.tar.gz
+
+# Or build from source
+git clone https://github.com/rahulkj/coffer &amp;&amp; cd coffer
+make build        # ./bin/cofferd and ./bin/keyring
+make install      # keyring only, into $(go env GOPATH)/bin</code></pre>
+          </div>
+        </div>
+        <div class="callout">Check what you installed: <code>keyring --version</code>, <code>cofferd -version</code>, and <code>keyring passgen</code> (works with no server, session, or network).</div>
+      </section>
+
+      <section class="card section">
+        <h2>2. Run a server and log in</h2>
+<pre><code>make build
+export COFFER_MASTER_KEY="$(./bin/keyring keygen)"    # exactly 32 bytes, base64
+./bin/cofferd &amp;
+grep -i password server.log   # bootstrap admin password, printed ONCE</code></pre>
+        <p>In another shell:</p>
+<pre><code>export COFFER_SERVER=http://127.0.0.1:8080
+./bin/keyring login --user admin
+./bin/keyring whoami          # identity, role, grants, home namespace
+./bin/keyring status          # health, config path, session state</code></pre>
+        <ul class="list-tight">
+          <li>Back up <code>COFFER_MASTER_KEY</code> somewhere that is not this repository — losing it makes every stored secret permanently unreadable, by design.</li>
+          <li>The session token lives in <code>~/.coffer/config.json</code> (0600 in a 0700 directory). <code>keyring status</code> prints the resolved path when login “didn’t work”.</li>
+          <li>Want the end-to-end check? <code>make smoke</code> boots a server and drives the CLI through 100+ assertions.</li>
+        </ul>
+      </section>
+
+      <section class="card section">
+        <h2>3. Your first secret</h2>
+<pre><code># Value from stdin — never in shell history or ps
+printf 'hunter2-but-longer' | keyring set services/api/db/password
+
+keyring get services/api/db/password            # value + metadata footer (stderr)
+keyring get services/api/db/password --raw      # value only, no trailing newline
+keyring get services/api/db/password --field value
+
+# Credentials and typed secrets
+keyring set /prod/db --username app --password 'db-pass'
+keyring set /prod/db --type database --url 'postgres://app@db:5432/app' --username app --password 'db-pass'
+keyring get /prod/db --field password
+
+# Generate without handling the value: the SERVER mints it
+keyring passgen --store /tokens/api
+keyring get /tokens/api --raw
+
+keyring ls / --long
+keyring find /prod --type database</code></pre>
+        <p class="small muted">Paths are strict: leading <code>/</code>, no trailing slash, no <code>//</code>/<code>.</code>/<code>..</code> segments, segment alphabet <code>[A-Za-z0-9._]</code> — rejected client-side (exit 2), never normalized. Full rules in the <a href="keyring.html">keyring reference</a>.</p>
+      </section>
+
+      <section class="card section">
+        <h2>4. Namespaces: work in one tenant</h2>
+        <p>The first path segment is a namespace. Create one and make it current, then type short relative paths:</p>
+<pre><code>keyring namespace create prod --use
+keyring set db/password          # → /prod/db/password
+keyring get db/password --raw
+keyring --namespace stage get db/password --raw   # one-off, no config change
+COFFER_NAMESPACE=prod keyring ls                  # env wins too
+
+keyring namespace list           # registered namespaces + your role
+keyring namespace use -          # back to the previous namespace
+keyring namespace use none       # legacy root-relative behaviour</code></pre>
+        <p class="small muted">Absolute paths are never rewritten. Grants still decide access inside a namespace; membership is the ceiling on top. See <a href="advanced.html">Advanced → Namespaces</a>.</p>
+      </section>
+
+      <section class="card section">
+        <h2>5. A token for automation</h2>
+        <p>CI shouldn’t log in with a password. Mint a named token scoped to one namespace and mode — it expires only if you say so:</p>
+<pre><code># Human (session) mints once; value shown once
+keyring tokens create --name ci-deploy --namespace prod --mode read --ttl 720h
+#   equivalently: 30d, 52w, 1y … or omit --ttl for never-expiring
+
+# CI job
+COFFER_TOKEN='&lt;value&gt;' keyring get db/password --raw
+
+keyring tokens list --never      # audit your forever tokens
+keyring tokens revoke ci-deploy  # kill it everywhere, immediately</code></pre>
+        <p>Alternatively inject secrets into a child process without shell variables: <code>keyring exec --env DB_PASS=/prod/db/password -- ./deploy.sh</code>.</p>
+      </section>
+
+      <section class="card section">
+        <h2>6. Where to next</h2>
+        <div class="grid grid-3">
+          <div>
+            <h3>References</h3>
+            <ul class="list-tight">
+              <li><a href="keyring.html">Keyring CLI</a> — every command and flag</li>
+              <li><a href="cofferd.html">Cofferd server</a> — configuration, storage, deployment</li>
+              <li><a href="api.html">HTTP API</a> — endpoints and examples</li>
+            </ul>
+          </div>
+          <div>
+            <h3>Go deeper</h3>
+            <ul class="list-tight">
+              <li><a href="advanced.html">Advanced</a> — grants, tenancy, token policy, scaling</li>
+              <li><a href="workflows.html">Workflows</a> — lifecycle, admin, CI/CD, key rotation</li>
+              <li><a href="architecture.html">Architecture &amp; ADRs</a> — why it is built this way</li>
+            </ul>
+          </div>
+          <div>
+            <h3>Operate</h3>
+            <ul class="list-tight">
+              <li><a href="cofferd.html">Postgres provisioning &amp; pools</a></li>
+              <li><a href="advanced.html">Backup/restore &amp; troubleshooting</a></li>
+              <li><a href="releases.html">Release notes &amp; upgrades</a></li>
+            </ul>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="footer"><div class="container small">Coffer getting started • <a href="https://github.com/rahulkj/coffer" target="_blank" rel="noopener">GitHub</a></div></footer>
+  <script src="../js/main.js"></script>
+</body>
+</html>
