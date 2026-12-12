@@ -168,12 +168,17 @@ summary { cursor: pointer; color: #dfe7ff; font-weight: 600; }
 /* The generic details card style must not leak into the nav. */
 .nav-group details { border: none; padding: 0; margin: 0; background: transparent; }
 .dropdown {
-  position: absolute; top: calc(100% + 6px); left: 0; min-width: 252px;
+  /* Flush against the header item (no gap): a gap here is dead space the
+     pointer crosses on its way down, which drops hover and vanishes the
+     menu before an item can be clicked. The ::before bridge extends the
+     hover area a further 12px upward for diagonal approaches. */
+  position: absolute; top: 100%; left: 0; min-width: 252px;
   background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
   padding: 8px; box-shadow: var(--shadow);
   display: flex; flex-direction: column; gap: 2px; z-index: 40;
   margin: 0; list-style: none;
 }
+.dropdown::before { content: ""; position: absolute; top: -12px; left: 0; right: 0; height: 12px; }
 .dropdown a { padding: 8px 10px; border-radius: 8px; white-space: nowrap; color: var(--muted); display: block; }
 .dropdown a:hover { background: rgba(124, 196, 255, .12); color: var(--text); text-decoration: none; }
 @media (max-width: 980px) {
