@@ -14,15 +14,26 @@
         <ul>
           <li><a data-page="index.html" href="../index.html">Home</a></li>
           <li><a data-page="getting-started.html" href="getting-started.html">Getting Started</a></li>
-          <li><a data-page="keyring.html" href="keyring.html">Keyring</a></li>
+          <li class="nav-group"><details><summary>CLI</summary><ul class="dropdown">
+            <li><a data-page="keyring.html" href="keyring.html">Keyring Reference</a></li>
+            <li><a href="keyring.html#sessions">Sessions &amp; Login</a></li>
+            <li><a href="keyring.html#secrets">Secrets &amp; Generation</a></li>
+            <li><a href="keyring.html#namespaces">Namespaces</a></li>
+            <li><a href="keyring.html#tokens">API Tokens</a></li>
+            <li><a href="keyring.html#typed">Typed Credentials</a></li>
+            <li><a href="keyring.html#admin">Admin &amp; Audit</a></li>
+            <li><a href="keyring.html#config">Config, Env &amp; Exit Codes</a></li>
+          </ul></details></li>
           <li><a data-page="cofferd.html" href="cofferd.html">Cofferd</a></li>
           <li><a data-page="api.html" href="api.html">API Docs</a></li>
-          <li><a data-page="advanced.html" href="advanced.html">Advanced</a></li>
-          <li><a data-page="architecture.html" href="architecture.html">Architecture</a></li>
-          <li><a data-page="diagrams.html" href="diagrams.html">Diagrams</a></li>
-          <li><a data-page="workflows.html" href="workflows.html">Workflows</a></li>
+          <li class="nav-group"><details><summary>Architecture</summary><ul class="dropdown">
+            <li><a data-page="architecture.html" href="architecture.html">Overview &amp; ADRs</a></li>
+            <li><a data-page="diagrams.html" href="diagrams.html">Diagrams</a></li>
+            <li><a data-page="workflows.html" href="workflows.html">Workflows</a></li>
+            <li><a data-page="advanced.html" href="advanced.html">Advanced Configuration</a></li>
+          </ul></details></li>
           <li><a data-page="comparison.html" href="comparison.html">Comparison</a></li>
-          <li><a data-page="releases.html" href="releases.html">Release Notes</a></li>
+          <li><a data-page="releases.html" href="releases.html">Releases</a></li>
         </ul>
       </nav>
     </div>
@@ -171,6 +182,10 @@
         <div class="callout">Coffer’s design intentionally optimizes for a narrower, secure, and explainable core rather than feature breadth.</div>
       </section>
     </div>
+      <nav class="page-nav" aria-label="Documentation flow">
+        <a class="prev" href="workflows.html"><span class="label">← Previous</span>Workflows</a>
+        <a class="next" href="releases.html"><span class="label">Next →</span>Release Notes</a>
+      </nav>
   </main>
 
   <footer class="footer"><div class="container small">Coffer comparison matrix • <a href="https://github.com/rahulkj/coffer" target="_blank" rel="noopener">GitHub</a></div></footer>

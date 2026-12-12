@@ -222,16 +222,25 @@ The bootstrap admin password is generated and printed **once** to the log:
 grep -i password server.log
 ```
 
-Then, from another shell:
+Then, from another shell — log in, pick a namespace, and work inside it
+with short relative paths (the first path segment is the namespace;
+`namespace use` is a local working-folder choice, stored in your config):
 
 ```sh
 export COFFER_SERVER=http://127.0.0.1:8080
 ./bin/keyring login --user admin
+./bin/keyring namespace create prod --use   # relative paths now land under /prod/
 
-printf 'hunter2-but-longer' | ./bin/keyring set services/api/db/password
-./bin/keyring get services/api/db/password --raw
-./bin/keyring ls / --long
+printf 'hunter2-but-longer' | ./bin/keyring set db/password
+./bin/keyring get db/password --raw
+./bin/keyring ls --long
 ```
+
+Absolute paths (`/prod/db/password`) always mean exactly what they say,
+namespace or not. For automation, mint a token scoped to the namespace
+you are in (`keyring tokens create --name ci --mode read --ttl 720h`,
+shown once) and run CI with `COFFER_TOKEN` — see
+[Namespaces and API tokens](#namespaces-and-api-tokens).
 
 Run `make smoke` instead and it does all of that for you, against the built
 binaries, and exits non-zero if any assertion disagrees.

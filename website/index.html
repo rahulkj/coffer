@@ -15,15 +15,26 @@
         <ul>
           <li><a data-page="index.html" href="index.html">Home</a></li>
           <li><a data-page="getting-started.html" href="pages/getting-started.html">Getting Started</a></li>
-          <li><a data-page="keyring.html" href="pages/keyring.html">Keyring</a></li>
+          <li class="nav-group"><details><summary>CLI</summary><ul class="dropdown">
+            <li><a data-page="keyring.html" href="pages/keyring.html">Keyring Reference</a></li>
+            <li><a href="pages/keyring.html#sessions">Sessions &amp; Login</a></li>
+            <li><a href="pages/keyring.html#secrets">Secrets &amp; Generation</a></li>
+            <li><a href="pages/keyring.html#namespaces">Namespaces</a></li>
+            <li><a href="pages/keyring.html#tokens">API Tokens</a></li>
+            <li><a href="pages/keyring.html#typed">Typed Credentials</a></li>
+            <li><a href="pages/keyring.html#admin">Admin &amp; Audit</a></li>
+            <li><a href="pages/keyring.html#config">Config, Env &amp; Exit Codes</a></li>
+          </ul></details></li>
           <li><a data-page="cofferd.html" href="pages/cofferd.html">Cofferd</a></li>
           <li><a data-page="api.html" href="pages/api.html">API Docs</a></li>
-          <li><a data-page="advanced.html" href="pages/advanced.html">Advanced</a></li>
-          <li><a data-page="architecture.html" href="pages/architecture.html">Architecture</a></li>
-          <li><a data-page="diagrams.html" href="pages/diagrams.html">Diagrams</a></li>
-          <li><a data-page="workflows.html" href="pages/workflows.html">Workflows</a></li>
+          <li class="nav-group"><details><summary>Architecture</summary><ul class="dropdown">
+            <li><a data-page="architecture.html" href="pages/architecture.html">Overview &amp; ADRs</a></li>
+            <li><a data-page="diagrams.html" href="pages/diagrams.html">Diagrams</a></li>
+            <li><a data-page="workflows.html" href="pages/workflows.html">Workflows</a></li>
+            <li><a data-page="advanced.html" href="pages/advanced.html">Advanced Configuration</a></li>
+          </ul></details></li>
           <li><a data-page="comparison.html" href="pages/comparison.html">Comparison</a></li>
-          <li><a data-page="releases.html" href="pages/releases.html">Release Notes</a></li>
+          <li><a data-page="releases.html" href="pages/releases.html">Releases</a></li>
         </ul>
       </nav>
     </div>
@@ -128,31 +139,66 @@ printf 'a-long-secret-value' | ./bin/keyring set api/db/password
     <section class="section">
       <div class="container">
         <div class="card">
-          <h2>Documentation map</h2>
-          <div class="grid grid-3">
+          <h2>Start here — a guided path</h2>
+          <p class="lead">
+            New to Coffer? Follow the path in order: get it running inside a namespace,
+            learn the CLI you’ll touch every day, then run the server properly. Reference
+            docs below are grouped the same way the nav is — all CLI together, then
+            server/API, then architecture.
+          </p>
+          <div class="grid grid-4" style="margin-top:16px;">
+            <div class="path-step">
+              <span class="step-num">1</span>
+              <h3><a href="pages/getting-started.html">Getting started</a></h3>
+              <p class="small muted">Install, boot <code>cofferd</code>, log in, pick a namespace, store your first secret the short way.</p>
+            </div>
+            <div class="path-step">
+              <span class="step-num">2</span>
+              <h3><a href="pages/keyring.html">Keyring CLI</a></h3>
+              <p class="small muted">The daily driver: secrets, namespaces, tokens, typed credentials, generation, admin.</p>
+            </div>
+            <div class="path-step">
+              <span class="step-num">3</span>
+              <h3><a href="pages/cofferd.html">Cofferd server</a></h3>
+              <p class="small muted">Configuration, Postgres pools, storage/crypto, key rotation, health &amp; metrics.</p>
+            </div>
+            <div class="path-step">
+              <span class="step-num">4</span>
+              <h3><a href="pages/api.html">API &amp; advanced</a></h3>
+              <p class="small muted">Automate over HTTP, then go deep: tenancy, token policy, scaling, troubleshooting.</p>
+            </div>
+          </div>
+          <div class="grid grid-3 docmap" style="margin-top:18px;">
             <div>
-              <h3>Start &amp; reference</h3>
+              <h3>CLI docs — keyring</h3>
               <ul class="list-tight">
-                <li><a href="pages/getting-started.html">Getting started</a> — install, first server, first secret, namespaces, CI tokens</li>
-                <li><a href="pages/keyring.html">Keyring CLI</a> — every command, flags, typed credentials, config/env/exit codes</li>
-                <li><a href="pages/cofferd.html">Cofferd server</a> — env vars, endpoints, storage/crypto, Postgres pools, key rotation</li>
-                <li><a href="pages/api.html">API documentation</a> — endpoints, auth/tokens/namespaces, examples, error model</li>
+                <li><a href="pages/keyring.html">Keyring reference</a> — every command &amp; flag</li>
+                <li><a href="pages/keyring.html#sessions">Sessions, login &amp; passgen</a></li>
+                <li><a href="pages/keyring.html#secrets">Secrets, rotate, restore, exec</a></li>
+                <li><a href="pages/keyring.html#namespaces">Namespaces</a> &amp; <a href="pages/keyring.html#tokens">API tokens</a></li>
+                <li><a href="pages/keyring.html#typed">Typed credentials</a></li>
+                <li><a href="pages/keyring.html#admin">Admin, users &amp; audit</a></li>
+                <li><a href="pages/getting-started.html">Getting started</a> — the guided CLI tour</li>
               </ul>
             </div>
             <div>
-              <h3>Go deeper</h3>
+              <h3>Server &amp; API — cofferd</h3>
               <ul class="list-tight">
-                <li><a href="pages/advanced.html">Advanced</a> — authorization, tenancy, token policy, audit, backup, scaling, troubleshooting, upgrades</li>
-                <li><a href="pages/workflows.html">Workflows</a> — login, CRUD, generate/rotate, export/import, admin/audit, CI/CD</li>
-                <li><a href="pages/releases.html">Release notes</a> — versions, highlights, install guidance</li>
-                <li><a href="pages/architecture.html">Architecture documents</a> — components, data plane, security model, ADR summaries</li>
-                <li><a href="pages/diagrams.html">Sequence &amp; system diagrams</a> — login, read/write, generate, tokens, deploy flows</li>
+                <li><a href="pages/cofferd.html">Cofferd reference</a> — env vars, storage, pools</li>
+                <li><a href="pages/api.html">HTTP API</a> — endpoints, auth, tokens, namespaces</li>
+                <li><a href="pages/advanced.html">Advanced configuration</a> — scaling, backup, upgrades</li>
+                <li><a href="pages/cofferd.html#rotation">Key rotation &amp; <code>rekey</code></a></li>
+                <li><a href="pages/cofferd.html#health">Health, readiness &amp; metrics</a></li>
               </ul>
             </div>
             <div>
-              <h3>Evaluate</h3>
+              <h3>Architecture</h3>
               <ul class="list-tight">
-                <li><a href="pages/comparison.html">Comparison matrix</a> — Coffer vs common alternatives</li>
+                <li><a href="pages/architecture.html">Overview &amp; ADRs</a> — components, security model, decisions</li>
+                <li><a href="pages/diagrams.html">Diagrams</a> — system, sequences, authz flow</li>
+                <li><a href="pages/workflows.html">Workflows</a> — lifecycle, admin, CI/CD, rotation</li>
+                <li><a href="pages/advanced.html">Deep dives</a> — grants, tenancy, token policy, audit</li>
+                <li><a href="pages/comparison.html">Comparison</a> &amp; <a href="pages/releases.html">Release notes</a></li>
                 <li><a href="https://github.com/rahulkj/coffer/actions" target="_blank" rel="noopener">CI pipeline status</a></li>
               </ul>
             </div>

@@ -33,6 +33,10 @@ pre {
   border-radius: 12px;
   padding: 14px 16px;
   overflow: auto;
+  /* Wrap long lines inside the card instead of clipping/scrolling them
+     out of sight (visual wrap only — copied text stays byte-exact). */
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
   margin: 12px 0 18px;
 }
 code {
@@ -86,15 +90,35 @@ p { margin: 0 0 12px; color: var(--muted); }
 .btn.primary { background: linear-gradient(135deg, #2b6cb0, #2f855a); border-color: transparent; }
 .btn:hover { text-decoration: none; filter: brightness(1.08); }
 .grid { display: grid; gap: 18px; }
+/* Grid items default to min-width:auto, so a wide table (or long code
+   token) inside a column forces the whole grid past its container and
+   text ends up touching/overflowing the card boundary. Let columns
+   shrink and let the table-wrap scroll internally instead. */
+.grid > *, .layout-doc > *, .hero-grid > * { min-width: 0; }
+.card { overflow-wrap: break-word; }
 .grid-2 { grid-template-columns: repeat(2, minmax(0,1fr)); }
 .grid-3 { grid-template-columns: repeat(3, minmax(0,1fr)); }
 .section { padding: 18px 0 8px; }
+/* Sections wearing .card must keep the card's horizontal padding: the
+   .section shorthand above zeroes it, which put headings and text flush
+   against the card border (tables hid it; bare headings showed it). */
+.card.section { padding: 26px 28px; }
+/* Stacked section cards need air between them: padding inside each card
+   puts content off the borders, but without margins the cards themselves
+   touch. One rhythm everywhere (page flow and doc-column alike). */
+.card.section + .card.section { margin-top: 24px; }
+.card.section > h2 { margin-bottom: 14px; }
+.card.section > :last-child { margin-bottom: 0; }
 .section-title { margin-bottom: 14px; }
 .muted { color: var(--muted); }
 .list-tight { margin: 8px 0 0 18px; color: var(--muted); }
 .list-tight li { margin: 4px 0; }
-.table-wrap { overflow: auto; border: 1px solid var(--border); border-radius: 12px; }
-table { width: 100%; border-collapse: collapse; min-width: 640px; background: rgba(14,20,40,.55); }
+.table-wrap { overflow: auto; max-width: 100%; border: 1px solid var(--border); border-radius: 12px; }
+table { width: 100%; border-collapse: collapse; background: rgba(14,20,40,.55); }
+/* Long tokens (env vars, commands) must wrap inside their cell instead of
+   overflowing into the next column or past the card boundary. */
+td, th { overflow-wrap: break-word; }
+td code, th code { overflow-wrap: anywhere; }
 th, td { padding: 12px 14px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
 th { color: #dfe7ff; background: rgba(27,37,71,.8); font-size: .92rem; }
 tr:last-child td { border-bottom: none; }
@@ -116,16 +140,107 @@ tr:last-child td { border-bottom: none; }
 .post { background: rgba(124,196,255,.18); color: #cfeaff; }
 .put { background: rgba(255,211,122,.18); color: #ffe7ad; }
 .del { background: rgba(255,154,169,.18); color: #ffd0d7; }
-.kv { display: grid; grid-template-columns: 180px 1fr; gap: 8px 12px; margin: 10px 0; }
+.kv { display: grid; grid-template-columns: minmax(0, 180px) minmax(0, 1fr); gap: 8px 12px; margin: 10px 0; }
+.kv > * { min-width: 0; }
 .kv div:nth-child(odd) { color: #dfe7ff; font-weight: 600; }
-.mermaid { background: #0e1428; border: 1px solid var(--border); border-radius: 12px; padding: 12px; margin: 12px 0 18px; }
+/* Inline code in prose wraps anywhere rather than forcing horizontal
+   scroll (pre blocks keep their own scrolling and never wrap). */
+code { overflow-wrap: anywhere; }
+pre code { overflow-wrap: break-word; }
+.mermaid { background: #0e1428; border: 1px solid var(--border); border-radius: 12px; padding: 12px; margin: 12px 0 18px; min-height: 180px; box-sizing: border-box; }
 .footer { border-top: 1px solid var(--border); margin-top: 30px; padding: 22px 0 40px; color: var(--muted); }
 .small { font-size: .92rem; }
 hr.sep { border: 0; border-top: 1px solid var(--border); margin: 18px 0; }
 details { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; background: rgba(14,20,40,.3); margin: 10px 0; }
 summary { cursor: pointer; color: #dfe7ff; font-weight: 600; }
+/* Grouped navigation: dropdowns keep related docs together (all CLI
+   pages/sections under "CLI"; diagrams, overview, workflows, and advanced
+   configuration under "Architecture") instead of one flat 11-item row. */
+.nav-group { position: relative; }
+.nav-group summary {
+  list-style: none; cursor: pointer; color: var(--muted);
+  font-size: .95rem; padding: 8px 4px;
+  display: flex; align-items: center; gap: 6px; user-select: none;
+}
+.nav-group summary::-webkit-details-marker { display: none; }
+.nav-group summary::after { content: "▾"; font-size: .72em; color: var(--accent-2); }
+.nav-group summary:hover, .nav-group summary:focus-visible, .nav-group[open] summary { color: var(--text); }
+/* The generic details card style must not leak into the nav. */
+.nav-group details { border: none; padding: 0; margin: 0; background: transparent; }
+.dropdown {
+  position: absolute; top: calc(100% + 6px); left: 0; min-width: 252px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+  padding: 8px; box-shadow: var(--shadow);
+  display: flex; flex-direction: column; gap: 2px; z-index: 40;
+  margin: 0; list-style: none;
+}
+.dropdown a { padding: 8px 10px; border-radius: 8px; white-space: nowrap; color: var(--muted); display: block; }
+.dropdown a:hover { background: rgba(124, 196, 255, .12); color: var(--text); text-decoration: none; }
+@media (max-width: 980px) {
+  .dropdown { position: static; box-shadow: none; border: none; background: transparent; padding: 2px 0 8px 14px; min-width: 0; }
+  .dropdown a { white-space: normal; }
+}
+
+/* Guided learning path (homepage): numbered steps in reading order. */
+.grid-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+@media (max-width: 980px) { .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 640px) { .grid-4 { grid-template-columns: 1fr; } }
+.path-step {
+  background: rgba(14, 20, 40, .55); border: 1px solid var(--border);
+  border-radius: 12px; padding: 18px; box-sizing: border-box;
+}
+.path-step h3 { margin-top: 10px; }
+.step-num {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 28px; height: 28px; border-radius: 999px;
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  color: #08111f; font-weight: 800; font-size: .9rem;
+}
+
+/* Prev/next flow through the documentation, in reading order. */
+.page-nav { display: flex; gap: 16px; margin-top: 22px; }
+.page-nav a {
+  flex: 1; border: 1px solid var(--border); border-radius: 12px;
+  background: var(--panel); padding: 14px 18px; color: var(--text);
+}
+.page-nav a:hover { text-decoration: none; border-color: var(--accent); }
+.page-nav .next { text-align: right; }
+.page-nav .label { display: block; font-size: .8rem; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; margin-bottom: 4px; }
+.page-nav .spacer { flex: 1; }
+
 @media (max-width: 980px) {
   .hero-grid, .grid-3, .grid-2, .layout-doc { grid-template-columns: 1fr; }
   .toc { position: static; }
   nav ul { gap: 2px 10px; }
 }
+@media (max-width: 640px) {
+  /* Narrow screens: keep table columns readable and scroll inside the
+     table-wrap rather than squeezing cells to nothing. */
+  table { min-width: 560px; }
+  .card { padding: 16px; }
+  .card.section { padding: 20px 16px; }
+  .card.section + .card.section { margin-top: 16px; }
+  /* Label-over-value keeps definition lists inside the card on phones. */
+  .kv { grid-template-columns: minmax(0, 1fr); gap: 2px 0; }
+  .kv div:nth-child(even) { margin-bottom: 10px; }
+  .nav-wrap { flex-wrap: wrap; padding: 8px 0; }
+}
+
+/* Anchored sections must not hide under the sticky header. */
+section[id] { scroll-margin-top: 88px; }
+/* First headings sit flush with the card's top padding (no stray gap). */
+.card.section > h2:first-child, .card > h2:first-child { margin-top: 0; }
+.card h3:first-child, .grid > div > h3:first-child { margin-top: 0; }
+
+/* Documentation map: three equal mini-cards, headings and lists sharing
+   one inset so the columns read as aligned units instead of loose text
+   floating at different edges. */
+.docmap > div {
+  background: rgba(14, 20, 40, .55);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 18px;
+  box-sizing: border-box;
+}
+.docmap h3 { margin-top: 0; }
+.docmap ul { margin: 8px 0 0; padding-left: 18px; }

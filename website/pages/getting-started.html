@@ -15,15 +15,26 @@
         <ul>
           <li><a data-page="index.html" href="../index.html">Home</a></li>
           <li><a data-page="getting-started.html" href="getting-started.html">Getting Started</a></li>
-          <li><a data-page="keyring.html" href="keyring.html">Keyring</a></li>
+          <li class="nav-group"><details><summary>CLI</summary><ul class="dropdown">
+            <li><a data-page="keyring.html" href="keyring.html">Keyring Reference</a></li>
+            <li><a href="keyring.html#sessions">Sessions &amp; Login</a></li>
+            <li><a href="keyring.html#secrets">Secrets &amp; Generation</a></li>
+            <li><a href="keyring.html#namespaces">Namespaces</a></li>
+            <li><a href="keyring.html#tokens">API Tokens</a></li>
+            <li><a href="keyring.html#typed">Typed Credentials</a></li>
+            <li><a href="keyring.html#admin">Admin &amp; Audit</a></li>
+            <li><a href="keyring.html#config">Config, Env &amp; Exit Codes</a></li>
+          </ul></details></li>
           <li><a data-page="cofferd.html" href="cofferd.html">Cofferd</a></li>
           <li><a data-page="api.html" href="api.html">API Docs</a></li>
-          <li><a data-page="advanced.html" href="advanced.html">Advanced</a></li>
-          <li><a data-page="architecture.html" href="architecture.html">Architecture</a></li>
-          <li><a data-page="diagrams.html" href="diagrams.html">Diagrams</a></li>
-          <li><a data-page="workflows.html" href="workflows.html">Workflows</a></li>
+          <li class="nav-group"><details><summary>Architecture</summary><ul class="dropdown">
+            <li><a data-page="architecture.html" href="architecture.html">Overview &amp; ADRs</a></li>
+            <li><a data-page="diagrams.html" href="diagrams.html">Diagrams</a></li>
+            <li><a data-page="workflows.html" href="workflows.html">Workflows</a></li>
+            <li><a data-page="advanced.html" href="advanced.html">Advanced Configuration</a></li>
+          </ul></details></li>
           <li><a data-page="comparison.html" href="comparison.html">Comparison</a></li>
-          <li><a data-page="releases.html" href="releases.html">Release Notes</a></li>
+          <li><a data-page="releases.html" href="releases.html">Releases</a></li>
         </ul>
       </nav>
     </div>
@@ -70,10 +81,11 @@ make install      # keyring only, into $(go env GOPATH)/bin</code></pre>
 export COFFER_MASTER_KEY="$(./bin/keyring keygen)"    # exactly 32 bytes, base64
 ./bin/cofferd &amp;
 grep -i password server.log   # bootstrap admin password, printed ONCE</code></pre>
-        <p>In another shell:</p>
+        <p>From another shell, log in and pick the namespace you’ll work in — every relative path from here on resolves under it:</p>
 <pre><code>export COFFER_SERVER=http://127.0.0.1:8080
 ./bin/keyring login --user admin
-./bin/keyring whoami          # identity, role, grants, home namespace
+./bin/keyring namespace create prod --use   # current namespace = prod (local choice, stored in config)
+./bin/keyring whoami          # identity, role, grants, home, current namespace
 ./bin/keyring status          # health, config path, session state</code></pre>
         <ul class="list-tight">
           <li>Back up <code>COFFER_MASTER_KEY</code> somewhere that is not this repository — losing it makes every stored secret permanently unreadable, by design.</li>
@@ -83,51 +95,58 @@ grep -i password server.log   # bootstrap admin password, printed ONCE</code></p
       </section>
 
       <section class="card section">
-        <h2>3. Your first secret</h2>
+        <h2>3. Your first secret (inside your namespace)</h2>
+        <p>With <code>prod</code> current, type paths relative to it — <code>db/password</code> means <code>/prod/db/password</code>:</p>
 <pre><code># Value from stdin — never in shell history or ps
-printf 'hunter2-but-longer' | keyring set services/api/db/password
+printf 'hunter2-but-longer' | keyring set db/password
 
-keyring get services/api/db/password            # value + metadata footer (stderr)
-keyring get services/api/db/password --raw      # value only, no trailing newline
-keyring get services/api/db/password --field value
+keyring get db/password            # value + metadata footer (stderr), resolved /prod/db/password
+keyring get db/password --raw      # value only, no trailing newline
+keyring get db/password --field value
+keyring get /prod/db/password --raw   # absolute form works too, namespace or not
 
-# Credentials and typed secrets
-keyring set /prod/db --username app --password 'db-pass'
-keyring set /prod/db --type database --url 'postgres://app@db:5432/app' --username app --password 'db-pass'
-keyring get /prod/db --field password
+# Credentials and typed secrets (relative, same namespace)
+keyring set db --username app --password 'db-pass'
+keyring set db --type database --url 'postgres://app@db:5432/app' --username app --password 'db-pass'
+keyring get db --field password
 
 # Generate without handling the value: the SERVER mints it
-keyring passgen --store /tokens/api
-keyring get /tokens/api --raw
+keyring passgen --store tokens/api
+keyring get tokens/api --raw
 
-keyring ls / --long
-keyring find /prod --type database</code></pre>
-        <p class="small muted">Paths are strict: leading <code>/</code>, no trailing slash, no <code>//</code>/<code>.</code>/<code>..</code> segments, segment alphabet <code>[A-Za-z0-9._]</code> — rejected client-side (exit 2), never normalized. Full rules in the <a href="keyring.html">keyring reference</a>.</p>
+keyring ls --long                  # defaults to the current namespace subtree
+keyring find --type database       # searches /prod (current namespace); find / searches all you can read
+</code></pre>
+        <p class="small muted">Paths are strict: absolute paths start with <code>/</code> (relative ones join your current namespace instead), no trailing slash, no <code>//</code>/<code>.</code>/<code>..</code> segments, segment alphabet <code>[A-Za-z0-9._]</code> — rejected client-side (exit 2), never normalized. Full rules in the <a href="keyring.html">keyring reference</a>.</p>
       </section>
 
       <section class="card section">
-        <h2>4. Namespaces: work in one tenant</h2>
-        <p>The first path segment is a namespace. Create one and make it current, then type short relative paths:</p>
-<pre><code>keyring namespace create prod --use
-keyring set db/password          # → /prod/db/password
-keyring get db/password --raw
-keyring --namespace stage get db/password --raw   # one-off, no config change
-COFFER_NAMESPACE=prod keyring ls                  # env wins too
+        <h2>4. Namespaces: members, resolution, switching</h2>
+        <p>You’ve been working inside <code>prod</code> since §2. The first path segment <em>is</em> the namespace — a named tenant with membership on top of grants. Resolution order for relative paths:</p>
+<pre><code>keyring --namespace stage get db/password --raw   # 1. flag (before the sub-command)
+COFFER_NAMESPACE=prod keyring ls                  # 2. environment variable
+keyring get db/password --raw                     # 3. stored current namespace (prod)
+keyring get db/password --raw                     # 4. none set → legacy /db/password</code></pre>
+<pre><code>keyring namespace list                    # registered namespaces + your role
+keyring namespace members add prod alice --role writer   # membership (grants still decide prefixes)
+keyring namespace show prod               # members, counts, state
 
-keyring namespace list           # registered namespaces + your role
-keyring namespace use -          # back to the previous namespace
-keyring namespace use none       # legacy root-relative behaviour</code></pre>
-        <p class="small muted">Absolute paths are never rewritten. Grants still decide access inside a namespace; membership is the ceiling on top. See <a href="advanced.html">Advanced → Namespaces</a>.</p>
+keyring namespace use stage               # switch the working tenant
+keyring namespace use -                   # …and back again
+keyring namespace use none                # clear: relative = root-relative, as before namespaces</code></pre>
+        <p class="small muted">Absolute paths (<code>/prod/db/password</code>) are never rewritten or double-prefixed. Grants still decide access inside a namespace; membership is the ceiling on top. See <a href="advanced.html">Advanced → Namespaces</a>.</p>
       </section>
 
       <section class="card section">
         <h2>5. A token for automation</h2>
         <p>CI shouldn’t log in with a password. Mint a named token scoped to one namespace and mode — it expires only if you say so:</p>
-<pre><code># Human (session) mints once; value shown once
-keyring tokens create --name ci-deploy --namespace prod --mode read --ttl 720h
+<pre><code># Human (session) mints once; value shown once.
+# No --namespace needed here: prod is current, so the token scopes to prod.
+keyring tokens create --name ci-deploy --mode read --ttl 720h
 #   equivalently: 30d, 52w, 1y … or omit --ttl for never-expiring
+#   explicit form: keyring tokens create --name ci-deploy --namespace prod …
 
-# CI job
+# CI job (inside prod, read-only — the token cannot write or administer)
 COFFER_TOKEN='&lt;value&gt;' keyring get db/password --raw
 
 keyring tokens list --never      # audit your forever tokens
@@ -165,6 +184,10 @@ keyring tokens revoke ci-deploy  # kill it everywhere, immediately</code></pre>
         </div>
       </section>
     </div>
+      <nav class="page-nav" aria-label="Documentation flow">
+        <a class="prev" href="../index.html"><span class="label">← Previous</span>Home</a>
+        <a class="next" href="keyring.html"><span class="label">Next →</span>Keyring CLI</a>
+      </nav>
   </main>
 
   <footer class="footer"><div class="container small">Coffer getting started • <a href="https://github.com/rahulkj/coffer" target="_blank" rel="noopener">GitHub</a></div></footer>
