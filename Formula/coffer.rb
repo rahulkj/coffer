@@ -68,20 +68,20 @@ class Coffer < Formula
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/rahulkj/coffer/releases/download/v#{version}/coffer_#{version}_darwin_arm64.tar.gz"
-      sha256 "d3cc7ba37d5b15078391ced784e8b2b7bfa8aec12a2cb1103443cc635c87f921"
+      sha256 "ad43109cb5a205a211bc679dda53c99b31f4a661cc1e095fdbfc4597e71a21ad"
     else
       url "https://github.com/rahulkj/coffer/releases/download/v#{version}/coffer_#{version}_darwin_amd64.tar.gz"
-      sha256 "76dbf3663a268e90067b931708e3b88a8e4dd9e1c0c8984d4fc5dbb651461b3a"
+      sha256 "9fb12cd68c7ae9eb83622dfa2a40e18ebb20de545495dc224d18ad3f2f6ad480"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
       url "https://github.com/rahulkj/coffer/releases/download/v#{version}/coffer_#{version}_linux_arm64.tar.gz"
-      sha256 "82b5be3ef23dc8b14b708c4e82360e59ed5c50ab4e6ef7144934c604d1ae37f0"
+      sha256 "439e0de50cd08ac33c4192d264f34d451cb0ce73970a97d3c75f27f353accf06"
     else
       url "https://github.com/rahulkj/coffer/releases/download/v#{version}/coffer_#{version}_linux_amd64.tar.gz"
-      sha256 "37531e3556d04d6efdb55564e9aee349dacb0ad95cfe2844db22cea2ed753704"
+      sha256 "46abf4eda1acec9646a1076a14f06ae6ca67070ea2072dd0d68318335f2dd95a"
     end
   end
 
