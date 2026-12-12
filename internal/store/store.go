@@ -689,11 +689,17 @@ func (s *Store) columnExists(ctx context.Context, table, column string) (bool, e
 
 // isNotFound maps a driver error to ErrNotFound. SQLite and Postgres report
 // missing rows differently, and every caller wants the same answer.
+//
+// It also matches ErrNotFound itself: several getters convert
+// sql.ErrNoRows to ErrNotFound before returning (GetNamespace is one),
+// and a caller that feeds that result back through this helper must get
+// true — missing it once made the namespace backfill fatal on every
+// populated database ("backfill namespaces: not found" at boot).
 func isNotFound(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, sql.ErrNoRows) {
+	if errors.Is(err, ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
 		return true
 	}
 	// Postgres unique violations on a natural key look like conflicts, not

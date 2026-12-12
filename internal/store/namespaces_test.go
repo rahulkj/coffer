@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -160,6 +161,64 @@ func TestAPITokenRoundTrip(t *testing.T) {
 	if _, err := st.TokenForUser(ctx, "someone-else", "ci"); err != ErrNotFound {
 		t.Errorf("cross-user lookup err = %v", err)
 	}
+}
+
+// Regression: booting against a database that already has secrets and
+// grants must not fail in the namespace backfill. GetNamespace returns
+// the store's own ErrNotFound (converted from sql.ErrNoRows), and the
+// backfill fed it to isNotFound — which only matched sql.ErrNoRows — so
+// every populated database died at boot with
+// "backfill namespaces: not found".
+func TestBackfillOnReopenPopulatedDB(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "coffer.db")
+
+	st, err := Open(ctx, DriverSQLite, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := &User{ID: "u1", Username: "alice", Role: RoleUser}
+	if err := st.CreateUser(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ReplaceGrants(ctx, u.ID, []Grant{{UserID: u.ID, Prefix: "/legacy", CanRead: true, CanWrite: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutSecret(ctx, &Secret{SecretMeta: SecretMeta{Path: "/legacy/item", KeyID: "k1"}, WrappedDEK: []byte("w"), Nonce: []byte("n"), Ciphertext: []byte("x")}, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen: Migrate runs the backfill against the populated store.
+	st2, err := Open(ctx, DriverSQLite, path)
+	if err != nil {
+		t.Fatalf("reopen populated DB: %v", err)
+	}
+	defer st2.Close()
+	ns, err := st2.GetNamespace(ctx, "legacy")
+	if err != nil {
+		t.Fatalf("backfilled namespace: %v", err)
+	}
+	if ns.Name != "legacy" {
+		t.Errorf("namespace = %+v", ns)
+	}
+	m, err := st2.MemberFor(ctx, "legacy", u.ID)
+	if err != nil {
+		t.Fatalf("backfilled membership: %v", err)
+	}
+	if m.Role != NamespaceRoleWriter {
+		t.Errorf("membership role = %q, want writer (grant can write)", m.Role)
+	}
+
+	// And a second reopen is idempotent (row exists path).
+	st2.Close()
+	st3, err := Open(ctx, DriverSQLite, path)
+	if err != nil {
+		t.Fatalf("second reopen: %v", err)
+	}
+	defer st3.Close()
 }
 
 func TestPoolSetters(t *testing.T) {
