@@ -191,6 +191,7 @@ keyring users grant alice --grant /services/api/db:read   # narrower wins for /s
             <h2>Operations &amp; scaling</h2>
             <h3>Connection pools</h3>
             <p>Per-replica pools: total ≈ replicas × <code>COFFER_DB_MAX_OPEN_CONNS</code> (default 10) + headroom, against Postgres <code>max_connections</code> (stock 100). Pools grow on demand to the ceiling, recycle on <code>CONN_MAX_LIFETIME</code> (30m), and reap idle connections on <code>CONN_MAX_IDLE_TIME</code> (5m). The boot log prints the ceiling. Approaching the DB limit? Add PgBouncer in transaction-pooling mode (smoke-test it — pooling interacts with prepared statements) instead of raising both ends blindly. SQLite is single-connection by design.</p>
+            <p class="small">Measured shape (see <a href="https://github.com/rahulkj/coffer/blob/main/docs/LOAD-TEST.md" target="_blank" rel="noopener">docs/LOAD-TEST.md</a>): ~2.4k rps at 10 concurrent readers (p99 ≈ 16 ms), plateau ≈ 4.4k rps on one Postgres core regardless of pool 25 vs 50 — the database, not the pool or PQ decapsulation (~60 µs/op), is the ceiling. Scale the database first.</p>
             <h3>Key rotation drill</h3>
 <pre><code>NEW=$(keyring keygen)
 # restart: COFFER_ACTIVE_KEY_ID=k2, COFFER_MASTER_KEY=$NEW, COFFER_OLD_KEYS="k1=$OLD"

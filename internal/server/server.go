@@ -423,7 +423,7 @@ func (s *Server) auth(next http.HandlerFunc) http.Handler {
 		}
 
 		ctx := r.Context()
-		tok, user, grants, err := s.store.AuthByTokenHash(ctx, auth.HashToken(token))
+		tok, user, grants, memberships, err := s.store.AuthByTokenHash(ctx, auth.HashToken(token))
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				writeError(w, http.StatusUnauthorized, "invalid or expired token — run `keyring login`")
@@ -464,21 +464,17 @@ func (s *Server) auth(next http.HandlerFunc) http.Handler {
 		ctx = context.WithValue(ctx, ctxGrantsKey, grants)
 		ctx = context.WithValue(ctx, ctxTokenIDKey, tok.ID)
 		ctx = context.WithValue(ctx, ctxTokenKey, tok)
-		// One memberships query per request (non-admins only; the gate
-		// skips admins anyway) so namespaceGate answers from context
-		// instead of querying per secret checked — a listing checks every
-		// row. A failure here is not fatal: the gate falls back to its
-		// per-check lookups.
+		// Memberships arrived with the auth query (one round trip total);
+		// namespaceGate answers from this map instead of querying per
+		// secret checked — a listing checks every row. The map is always
+		// set (possibly empty) for non-admins so the gate never falls
+		// back to per-check lookups on the hot path.
 		if !s.cfg.DisableNamespaces && user.Role != store.RoleAdmin {
-			if memberships, err := s.store.MembershipsForUser(ctx, user.ID); err == nil {
-				byNamespace := make(map[string]store.NamespaceMember, len(memberships))
-				for _, m := range memberships {
-					byNamespace[m.Namespace] = m
-				}
-				ctx = context.WithValue(ctx, ctxMembershipsKey, byNamespace)
-			} else {
-				s.log.Error("load namespace memberships failed", "err", err)
+			byNamespace := make(map[string]store.NamespaceMember, len(memberships))
+			for _, m := range memberships {
+				byNamespace[m.Namespace] = m
 			}
+			ctx = context.WithValue(ctx, ctxMembershipsKey, byNamespace)
 		}
 		next(w, r.WithContext(ctx))
 	})

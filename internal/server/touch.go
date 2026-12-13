@@ -49,12 +49,23 @@ func (t *tokenToucher) shouldTouch(tokenID string) bool {
 	t.last[tokenID] = now
 
 	// Bound the map: a long-lived process sees token ids come and go. Entries
-	// older than ten intervals are no longer useful for throttling.
-	if len(t.last) > 4096 {
+	// older than ten intervals are no longer useful for throttling. If a
+	// burst of distinct live tokens still exceeds the cap (a 1M-user fleet
+	// can ping that many distinct tokens inside ten minutes), evict
+	// arbitrarily until bounded — the cost is one extra last_used_at write
+	// for an evicted token, never correctness. Mirrors loginLimiter.
+	const maxTracked = 4096
+	if len(t.last) > maxTracked {
 		for id, at := range t.last {
 			if now.Sub(at) > 10*t.interval {
 				delete(t.last, id)
 			}
+		}
+		for id := range t.last {
+			if len(t.last) <= maxTracked {
+				break
+			}
+			delete(t.last, id)
 		}
 	}
 	return true

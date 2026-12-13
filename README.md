@@ -1266,8 +1266,10 @@ sessions. Stock Postgres allows 100 connections: the default 2 replicas ×
 (`database pool … max_open_conns_per_replica`) so the arithmetic is visible
 before the database starts refusing connections. To scale up, raise
 `COFFER_DB_MAX_OPEN_CONNS`/`COFFER_DB_MAX_IDLE_CONNS` (an idle setting
-above the open ceiling is clamped to it, as `database/sql` always did)
-and/or Postgres
+above the open ceiling is clamped to it, as `database/sql` always did).
+Measured on top of that: a single Postgres saturates (~1 core, ~4.4k
+reads/s on the reference laptop) before pool size matters past ~25 —
+see [docs/LOAD-TEST.md](docs/LOAD-TEST.md), and/or Postgres
 `max_connections` together — connections are created on demand up to the
 ceiling and recycled after `COFFER_DB_CONN_MAX_LIFETIME` (30m), with idle
 ones closed after `COFFER_DB_CONN_MAX_IDLE_TIME` (5m). When

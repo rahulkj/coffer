@@ -433,28 +433,33 @@ func (s *Store) CountNeverExpiringTokens(ctx context.Context) (int, error) {
 	return n, nil
 }
 
-// AuthByTokenHash resolves a bearer token to its token, user and grants in one
-// round trip.
+// AuthByTokenHash resolves a bearer token to its token, user, grants and
+// namespace memberships in one round trip.
 //
 // This is the hottest query in the server: every authenticated request calls
-// it. Done as three separate statements (token, user, grants) it costs three
-// sequential round trips to Postgres before the handler does any work of its
-// own. The LEFT JOIN returns one row per grant — or a single row with NULL
-// grants for a user who has none — so the identity is assembled without a
-// second query, and the ORDER BY preserves the longest-prefix-first invariant
-// authorize() depends on.
-func (s *Store) AuthByTokenHash(ctx context.Context, hash string) (*Token, *User, []Grant, error) {
+// it. Done as separate statements (token, user, grants, memberships) it
+// would cost four sequential round trips to Postgres before the handler
+// does any work of its own — measured under load, that extra memberships
+// query was a visible slice of per-request database time. The LEFT JOINs
+// return the cross product of grants × memberships, deduplicated in the
+// scan below; typical cardinalities (a handful each) keep rows tiny, and
+// the ORDER BY preserves the longest-prefix-first invariant authorize()
+// depends on.
+func (s *Store) AuthByTokenHash(ctx context.Context, hash string) (*Token, *User, []Grant, []NamespaceMember, error) {
 	rows, err := s.db.QueryContext(ctx, s.rebind(`
 		SELECT t.id, t.user_id, t.token_hash, t.name, t.kind, t.namespace, t.can_read, t.can_write, t.never_expires, t.created_at, t.expires_at, t.last_used_at, t.revoked,
 		       u.id, u.username, u.role, u.disabled, u.created_at, u.updated_at,
-		       g.user_id, g.prefix, g.can_read, g.can_write, g.created_at
+		       g.user_id, g.prefix, g.can_read, g.can_write, g.created_at,
+		       m.namespace, m.role, COALESCE(n.disabled, 0), m.created_at
 		FROM tokens t
 		JOIN users u ON u.id = t.user_id
 		LEFT JOIN grants g ON g.user_id = u.id
+		LEFT JOIN namespace_members m ON m.user_id = u.id
+		LEFT JOIN namespaces n ON n.name = m.namespace
 		WHERE t.token_hash = ?
-		ORDER BY LENGTH(g.prefix) DESC, g.prefix ASC`), hash)
+		ORDER BY LENGTH(g.prefix) DESC, g.prefix ASC, m.namespace ASC`), hash)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("auth lookup: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("auth lookup: %w", err)
 	}
 	defer rows.Close()
 
@@ -470,8 +475,13 @@ func (s *Store) AuthByTokenHash(ctx context.Context, hash string) (*Token, *User
 		userCreated, userUpdated    string
 		gUserID, gPrefix, gCreated  sql.NullString
 		gRead, gWrite               sql.NullInt64
+		mNamespace, mRole, mCreated sql.NullString
+		mDisabled                   sql.NullInt64
 		found                       bool
 		grants                      []Grant
+		memberships                 []NamespaceMember
+		seenGrants                  = map[string]bool{}
+		seenMembers                 = map[string]bool{}
 	)
 	for rows.Next() {
 		if err := rows.Scan(
@@ -481,8 +491,9 @@ func (s *Store) AuthByTokenHash(ctx context.Context, hash string) (*Token, *User
 			&user.ID, &user.Username, &userRole,
 			&userDisabled, &userCreated, &userUpdated,
 			&gUserID, &gPrefix, &gRead, &gWrite, &gCreated,
+			&mNamespace, &mRole, &mDisabled, &mCreated,
 		); err != nil {
-			return nil, nil, nil, fmt.Errorf("scan auth identity: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("scan auth identity: %w", err)
 		}
 		if !found {
 			tok.CanRead = tokenCanRead != 0
@@ -498,7 +509,8 @@ func (s *Store) AuthByTokenHash(ctx context.Context, hash string) (*Token, *User
 			user.UpdatedAt = parseTime(userUpdated)
 			found = true
 		}
-		if gPrefix.Valid {
+		if gPrefix.Valid && !seenGrants[gPrefix.String] {
+			seenGrants[gPrefix.String] = true
 			grants = append(grants, Grant{
 				UserID:    gUserID.String,
 				Prefix:    gPrefix.String,
@@ -507,14 +519,25 @@ func (s *Store) AuthByTokenHash(ctx context.Context, hash string) (*Token, *User
 				CreatedAt: parseTime(gCreated.String),
 			})
 		}
+		if mNamespace.Valid && !seenMembers[mNamespace.String] {
+			seenMembers[mNamespace.String] = true
+			memberships = append(memberships, NamespaceMember{
+				Namespace: mNamespace.String,
+				UserID:    user.ID,
+				Username:  user.Username,
+				Role:      mRole.String,
+				Disabled:  mDisabled.Int64 != 0,
+				CreatedAt: parseTime(mCreated.String),
+			})
+		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, nil, nil, fmt.Errorf("auth lookup: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("auth lookup: %w", err)
 	}
 	if !found {
-		return nil, nil, nil, ErrNotFound
+		return nil, nil, nil, nil, ErrNotFound
 	}
-	return &tok, &user, grants, nil
+	return &tok, &user, grants, memberships, nil
 }
 
 // TouchToken records last use, for `keyring whoami` and for spotting a token

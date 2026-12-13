@@ -338,7 +338,7 @@ func TestAuthByTokenHash(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	tok, user, grants, err := s.AuthByTokenHash(ctx, "hash1")
+	tok, user, grants, _, err := s.AuthByTokenHash(ctx, "hash1")
 	if err != nil {
 		t.Fatalf("AuthByTokenHash: %v", err)
 	}
@@ -372,7 +372,7 @@ func TestAuthByTokenHash(t *testing.T) {
 		CreatedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
-	_, bob, bobGrants, err := s.AuthByTokenHash(ctx, "hash2")
+	_, bob, bobGrants, _, err := s.AuthByTokenHash(ctx, "hash2")
 	if err != nil {
 		t.Fatalf("AuthByTokenHash no grants: %v", err)
 	}
@@ -384,7 +384,7 @@ func TestAuthByTokenHash(t *testing.T) {
 	}
 
 	// An unknown token is ErrNotFound, the same answer a wrong token gets.
-	if _, _, _, err := s.AuthByTokenHash(ctx, "deadbeef"); !errors.Is(err, ErrNotFound) {
+	if _, _, _, _, err := s.AuthByTokenHash(ctx, "deadbeef"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("unknown token = %v, want ErrNotFound", err)
 	}
 
@@ -392,7 +392,7 @@ func TestAuthByTokenHash(t *testing.T) {
 	if err := s.RevokeToken(ctx, "t1"); err != nil {
 		t.Fatal(err)
 	}
-	tok, _, _, err = s.AuthByTokenHash(ctx, "hash1")
+	tok, _, _, _, err = s.AuthByTokenHash(ctx, "hash1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -402,7 +402,7 @@ func TestAuthByTokenHash(t *testing.T) {
 	if err := s.SetDisabled(ctx, "u2", true); err != nil {
 		t.Fatal(err)
 	}
-	_, bob, _, err = s.AuthByTokenHash(ctx, "hash2")
+	_, bob, _, _, err = s.AuthByTokenHash(ctx, "hash2")
 	if err != nil {
 		t.Fatal(err)
 	}
