@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Coffer Load Test Results</title>
+  <meta name="description" content="Measured Coffer read-path scaling: concurrency ramps on Postgres, pool-size and auth-query findings, SQLite baseline, and what 1M users x 10 secrets means in practice." />
+  <link rel="stylesheet" href="../css/styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-wrap">
+      <a class="brand" href="../index.html"><span class="brand-mark">C</span><span>Coffer</span></a>
+      <nav aria-label="Primary">
+        <ul>
+          <li><a data-page="index.html" href="../index.html">Home</a></li>
+          <li><a data-page="getting-started.html" href="getting-started.html">Getting Started</a></li>
+          <li class="nav-group"><details><summary>CLI</summary><ul class="dropdown">
+            <li><a data-page="keyring.html" href="keyring.html">Keyring Reference</a></li>
+            <li><a href="keyring.html#sessions">Sessions &amp; Login</a></li>
+            <li><a href="keyring.html#secrets">Secrets &amp; Generation</a></li>
+            <li><a href="keyring.html#namespaces">Namespaces</a></li>
+            <li><a href="keyring.html#tokens">API Tokens</a></li>
+            <li><a href="keyring.html#transit">Transit, Leases &amp; Dynamic Creds</a></li>
+            <li><a href="keyring.html#typed">Typed Credentials</a></li>
+            <li><a href="keyring.html#admin">Admin &amp; Audit</a></li>
+            <li><a href="keyring.html#config">Config, Env &amp; Exit Codes</a></li>
+          </ul></details></li>
+          <li><a data-page="cofferd.html" href="cofferd.html">Cofferd</a></li>
+          <li><a data-page="api.html" href="api.html">API Docs</a></li>
+          <li class="nav-group"><details><summary>Architecture</summary><ul class="dropdown">
+            <li><a data-page="architecture.html" href="architecture.html">Overview &amp; ADRs</a></li>
+            <li><a data-page="diagrams.html" href="diagrams.html">Diagrams</a></li>
+            <li><a data-page="workflows.html" href="workflows.html">Workflows</a></li>
+            <li><a data-page="advanced.html" href="advanced.html">Advanced Configuration</a></li>
+            <li><a data-page="load-test.html" href="load-test.html">Load Testing</a></li>
+          </ul></details></li>
+          <li><a data-page="comparison.html" href="comparison.html">Comparison</a></li>
+          <li><a data-page="releases.html" href="releases.html">Releases</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page">
+    <div class="container">
+      <div class="page-header">
+        <div class="kicker">Measured, not marketing</div>
+        <h1>Load Testing</h1>
+        <p class="lead">How the read path behaves under concurrency — and what actually saturates. Full report with methodology in the repo: <a href="https://github.com/rahulkj/coffer/blob/main/docs/LOAD-TEST.md" target="_blank" rel="noopener">docs/LOAD-TEST.md</a>. Reproduce it with the in-tree harness (<code>ci/loadtest</code>).</p>
+      </div>
+
+      <section class="card section">
+        <h2>The scenario: 1M users × 10 secrets</h2>
+        <p>Registered users don’t load the server — <strong>concurrent in-flight requests</strong> do. So the test seeds 20,000 users (each with a <code>/prod</code> read grant, membership, and session token) and drives concurrent downloads of 10 secrets, ramping concurrency from 10 to 500. Login cost (Argon2id, 50–90 ms) is measured separately and excluded from the read path, because tokens — not passwords — serve downloads.</p>
+        <div class="callout">Headline: at the measured ceiling (~4.4k reads/sec, single replica + single Postgres on a laptop), a simultaneous 1M-user burst of 10 reads each (10M reads) drains in <strong>~38 minutes</strong>. Spread over a day it’s ~116 rps average — trivial. At 10 concurrent downloaders: <strong>p50 ≈ 3.6 ms</strong>.</div>
+      </section>
+
+      <section class="card section">
+        <h2>Results — Postgres 17, default pool (10)</h2>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Concurrent readers</th><th>Requests</th><th>Throughput</th><th>Mean</th><th>p50</th><th>p90</th><th>p99</th><th>Errors</th></tr></thead>
+          <tbody>
+            <tr><td>10</td><td>2,000</td><td>2,450 rps</td><td>4.1 ms</td><td>3.6 ms</td><td>4.9 ms</td><td>15.6 ms</td><td>0</td></tr>
+            <tr><td>50</td><td>10,000</td><td>3,433 rps</td><td>14.5 ms</td><td>13.6 ms</td><td>22.3 ms</td><td>31.7 ms</td><td>0</td></tr>
+            <tr><td>100</td><td>20,000</td><td>3,924 rps</td><td>25.4 ms</td><td>23.6 ms</td><td>40.7 ms</td><td>59.7 ms</td><td>0</td></tr>
+            <tr><td>250</td><td>50,000</td><td>4,084 rps</td><td>61.1 ms</td><td>56.1 ms</td><td>100.8 ms</td><td>150.0 ms</td><td>0</td></tr>
+            <tr><td>500</td><td>100,000</td><td>4,191 rps</td><td>119.1 ms</td><td>109.4 ms</td><td>197.8 ms</td><td>296.0 ms</td><td>0</td></tr>
+          </tbody>
+        </table></div>
+        <p class="small muted">Throughput plateaus while latency grows linearly — a saturated shared resource (Postgres pinned at ~102% CPU, one core), never an error spiral. ~650k requests across all runs, zero errors.</p>
+      </section>
+
+      <section class="card section">
+        <h2>What saturates — and what doesn’t</h2>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Lever tested</th><th>Result</th></tr></thead>
+          <tbody>
+            <tr><td>Pool 10 → 25 → 50 (at 500 concurrent)</td><td>4,191 → 4,439 → 3,894 rps — <strong>no gain past ~10–25</strong>. Connections were never the constraint.</td></tr>
+            <tr><td>ML-KEM-1024 decapsulation (PQ wraps)</td><td>~60 µs/op standalone ≈ 0.25 core at 4k rps — <strong>not the lever</strong>.</td></tr>
+            <tr><td>Postgres query time (<code>pg_stat_statements</code>, 30k reads)</td><td>Auth query 55% (0.139 ms mean) · audit INSERT 19% · secret SELECT 8% · token-touch UPDATE the rest.</td></tr>
+            <tr><td>SQLite baseline (in-process, 1 token)</td><td>6,352 rps @10 concurrent (p99 4.5 ms), 6,704 rps @50 — proving the ceiling is the database tier, not Coffer’s crypto/HTTP.</td></tr>
+          </tbody>
+        </table></div>
+      </section>
+
+      <section class="card section">
+        <h2>Fixes shipped from these findings (v1.4.1)</h2>
+        <ul class="list-tight">
+          <li><strong>Memberships folded into the auth query.</strong> Namespace memberships (with each namespace’s disabled flag) now ride the single hot-path auth query instead of a separate per-request round trip: <strong>+9–12% throughput</strong> at 100–250 concurrency (4,101 → 4,589 rps @100; 4,271 → 4,649 rps @250).</li>
+          <li><strong>Token-toucher hard-bounded</strong> at 4,096 tracked tokens (same pattern as the login limiter), so a million-token fleet can’t grow the in-memory map without limit.</li>
+          <li><strong>Pool defaults deliberately unchanged.</strong> The data says spend headroom on the database itself (more cores), then PgBouncer/replicas — not on bigger pools. See <a href="advanced.html#ops">Operations &amp; scaling</a>.</li>
+        </ul>
+      </section>
+
+      <section class="card section">
+        <h2>How to reproduce</h2>
+<pre><code># Postgres + cofferd with the pool under test, 10 secrets at /prod/s0..s9,
+# users/tokens seeded (see docs/LOAD-TEST.md), then:
+BASE=http://127.0.0.1:8080 TOKENS=tokens.txt CONC=250 TOTAL=50000 \
+  go run ./ci/loadtest</code></pre>
+        <p class="small muted">Environment caveat: arm64 laptop, Docker Postgres 17 on loopback, server on the same host. Absolute numbers will differ on your hardware — the shape (Postgres-bound ceiling, pool-size irrelevance past ~25, per-request query count as the lever) is the durable finding. Full methodology, caveats, and extrapolation math: <a href="https://github.com/rahulkj/coffer/blob/main/docs/LOAD-TEST.md" target="_blank" rel="noopener">docs/LOAD-TEST.md</a>.</p>
+      </section>
+
+      <nav class="page-nav" aria-label="Documentation flow">
+        <a class="prev" href="advanced.html"><span class="label">← Previous</span>Advanced</a>
+        <a class="next" href="architecture.html"><span class="label">Next →</span>Architecture &amp; ADRs</a>
+      </nav>
+    </div>
+  </main>
+
+  <footer class="footer"><div class="container small">Coffer load testing • <a href="https://github.com/rahulkj/coffer/blob/main/docs/LOAD-TEST.md" target="_blank" rel="noopener">Full report (GitHub)</a></div></footer>
+  <script src="../js/main.js"></script>
+</body>
+</html>
