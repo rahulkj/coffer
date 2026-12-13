@@ -3,9 +3,11 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/rahulkj/coffer/internal/paths"
 )
@@ -596,8 +598,8 @@ func (s *Store) PutSecret(ctx context.Context, sec *Secret, actor string) error 
 	// clause.
 	err = tx.QueryRowContext(ctx, s.rebind(`
 		INSERT INTO secrets (path, type, version, key_id, wrapped_dek, nonce, ciphertext, note,
-		                     created_at, updated_at, updated_by)
-		VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
+		                     expires_at, lease_id, created_at, updated_at, updated_by)
+		VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (path) DO UPDATE SET
 		    type        = excluded.type,
 		    version     = secrets.version + 1,
@@ -606,11 +608,13 @@ func (s *Store) PutSecret(ctx context.Context, sec *Secret, actor string) error 
 		    nonce       = excluded.nonce,
 		    ciphertext  = excluded.ciphertext,
 		    note        = excluded.note,
+		    expires_at  = excluded.expires_at,
+		    lease_id    = excluded.lease_id,
 		    updated_at  = excluded.updated_at,
 		    updated_by  = excluded.updated_by
 		RETURNING version`),
 		sec.Path, sec.Type, sec.KeyID, sec.WrappedDEK, sec.Nonce, sec.Ciphertext, sec.Note,
-		now, now, actor).
+		expiryText(sec.ExpiresAt), sec.LeaseID, now, now, actor).
 		Scan(&sec.Version)
 	if err != nil {
 		return fmt.Errorf("put secret: %w", err)
@@ -637,25 +641,44 @@ func (s *Store) PutSecret(ctx context.Context, sec *Secret, actor string) error 
 	return nil
 }
 
+// expiryText renders an optional expiry for the TEXT column ("" = none).
+func expiryText(t *time.Time) string {
+	if t == nil || t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+// parseExpiry reads an optional expiry column back.
+func parseExpiry(s string) *time.Time {
+	if s == "" {
+		return nil
+	}
+	t := parseTime(s)
+	return &t
+}
+
 // GetSecret fetches a secret's ciphertext. Returns ErrNotFound if absent.
 func (s *Store) GetSecret(ctx context.Context, path string) (*Secret, error) {
 	var (
 		sec     Secret
 		created string
 		updated string
+		expires string
 	)
 	err := s.db.QueryRowContext(ctx, s.rebind(`
 		SELECT path, type, version, key_id, wrapped_dek, nonce, ciphertext, note,
-		       created_at, updated_at, updated_by
+		       expires_at, lease_id, created_at, updated_at, updated_by
 		FROM secrets WHERE path = ?`), path).
 		Scan(&sec.Path, &sec.Type, &sec.Version, &sec.KeyID, &sec.WrappedDEK, &sec.Nonce,
-			&sec.Ciphertext, &sec.Note, &created, &updated, &sec.UpdatedBy)
+			&sec.Ciphertext, &sec.Note, &expires, &sec.LeaseID, &created, &updated, &sec.UpdatedBy)
 	if isNotFound(err) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, fmt.Errorf("get secret: %w", err)
 	}
+	sec.ExpiresAt = parseExpiry(expires)
 	sec.CreatedAt = parseTime(created)
 	sec.UpdatedAt = parseTime(updated)
 	return &sec, nil
@@ -754,7 +777,7 @@ func (s *Store) ListSecrets(ctx context.Context, prefix string, recursive bool) 
 // requested prefix and the caller's grants before returning it.
 func (s *Store) ListSecretsForPrefixes(ctx context.Context, prefixes []string, recursive bool) ([]SecretMeta, error) {
 	const projection = `
-		SELECT path, type, version, key_id, note, created_at, updated_at, updated_by
+		SELECT path, type, version, key_id, note, expires_at, lease_id, created_at, updated_at, updated_by
 		FROM secrets`
 
 	var (
@@ -816,7 +839,7 @@ func (s *Store) ListSecretsForPrefixes(ctx context.Context, prefixes []string, r
 func (s *Store) AllSecrets(ctx context.Context) ([]Secret, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT path, type, version, key_id, wrapped_dek, nonce, ciphertext, note,
-		       created_at, updated_at, updated_by
+		       expires_at, lease_id, created_at, updated_at, updated_by
 		FROM secrets ORDER BY path`)
 	if err != nil {
 		return nil, fmt.Errorf("all secrets: %w", err)
@@ -829,11 +852,13 @@ func (s *Store) AllSecrets(ctx context.Context) ([]Secret, error) {
 			sec     Secret
 			created string
 			updated string
+			expires string
 		)
 		if err := rows.Scan(&sec.Path, &sec.Type, &sec.Version, &sec.KeyID, &sec.WrappedDEK, &sec.Nonce,
-			&sec.Ciphertext, &sec.Note, &created, &updated, &sec.UpdatedBy); err != nil {
+			&sec.Ciphertext, &sec.Note, &expires, &sec.LeaseID, &created, &updated, &sec.UpdatedBy); err != nil {
 			return nil, fmt.Errorf("scan secret: %w", err)
 		}
+		sec.ExpiresAt = parseExpiry(expires)
 		sec.CreatedAt = parseTime(created)
 		sec.UpdatedAt = parseTime(updated)
 		out = append(out, sec)
@@ -1302,6 +1327,244 @@ func (s *Store) backfillNamespaces(ctx context.Context) error {
 }
 
 // ---------------------------------------------------------------------------
+// Transit keys
+// ---------------------------------------------------------------------------
+
+const transitColumns = `path, type, current_version, key_id, wrapped_dek, nonce, ciphertext, created_at, updated_at, created_by`
+
+func scanTransitKey(row interface{ Scan(...any) error }) (*TransitKey, error) {
+	var (
+		k       TransitKey
+		created string
+		updated string
+	)
+	if err := row.Scan(&k.Path, &k.Type, &k.CurrentVersion, &k.KeyID, &k.WrappedDEK, &k.Nonce, &k.Ciphertext, &created, &updated, &k.CreatedBy); err != nil {
+		return nil, err
+	}
+	k.CreatedAt = parseTime(created)
+	k.UpdatedAt = parseTime(updated)
+	return &k, nil
+}
+
+// PutTransitKey creates or replaces a transit key's sealed blob (create
+// and rotation are the same write: a new latest version key inside).
+func (s *Store) PutTransitKey(ctx context.Context, k *TransitKey) error {
+	now := s.now()
+	if k.CreatedAt.IsZero() {
+		k.CreatedAt = parseTime(now)
+	}
+	k.UpdatedAt = parseTime(now)
+	_, err := s.db.ExecContext(ctx, s.rebind(`
+		INSERT INTO transit_keys (path, type, current_version, key_id, wrapped_dek, nonce, ciphertext, created_at, updated_at, created_by)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (path) DO UPDATE SET
+		    type = excluded.type, current_version = excluded.current_version,
+		    key_id = excluded.key_id, wrapped_dek = excluded.wrapped_dek,
+		    nonce = excluded.nonce, ciphertext = excluded.ciphertext,
+		    updated_at = excluded.updated_at`),
+		k.Path, k.Type, k.CurrentVersion, k.KeyID, k.WrappedDEK, k.Nonce, k.Ciphertext,
+		expiryText(&k.CreatedAt), now, k.CreatedBy)
+	if err != nil {
+		return fmt.Errorf("put transit key: %w", err)
+	}
+	return nil
+}
+
+// GetTransitKey returns one key record (sealed blob included — the caller
+// in internal/server is the only place allowed to Open it).
+func (s *Store) GetTransitKey(ctx context.Context, path string) (*TransitKey, error) {
+	row := s.db.QueryRowContext(ctx, s.rebind(`
+		SELECT `+transitColumns+` FROM transit_keys WHERE path = ?`), path)
+	k, err := scanTransitKey(row)
+	if isNotFound(err) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get transit key: %w", err)
+	}
+	return k, nil
+}
+
+// ListTransitKeys returns every key record, path order. Metadata-only
+// columns would need a second projection; handlers project before
+// answering, and the blob columns are never serialized (json:"-") — but
+// listing still reads them. Fine at transit-key scale (dozens, not millions).
+func (s *Store) ListTransitKeys(ctx context.Context) ([]TransitKey, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+transitColumns+` FROM transit_keys ORDER BY path`)
+	if err != nil {
+		return nil, fmt.Errorf("list transit keys: %w", err)
+	}
+	defer rows.Close()
+	var out []TransitKey
+	for rows.Next() {
+		k, err := scanTransitKey(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan transit key: %w", err)
+		}
+		out = append(out, *k)
+	}
+	return out, rows.Err()
+}
+
+// DeleteTransitKey removes a key record. Callers must confirm — this is
+// the point of no return for everything ever encrypted under it.
+func (s *Store) DeleteTransitKey(ctx context.Context, path string) error {
+	res, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM transit_keys WHERE path = ?`), path)
+	if err != nil {
+		return fmt.Errorf("delete transit key: %w", err)
+	}
+	return requireRow(res)
+}
+
+// ---------------------------------------------------------------------------
+// Leases
+// ---------------------------------------------------------------------------
+
+const leaseColumns = `id, path, kind, ttl_seconds, created_at, expires_at, renewable, revoked, created_by, meta`
+
+func scanLease(row interface{ Scan(...any) error }) (*Lease, error) {
+	var (
+		l                      Lease
+		created, expires, meta string
+		renewable, revoked     int
+	)
+	if err := row.Scan(&l.ID, &l.Path, &l.Kind, &l.TTLSec, &created, &expires, &renewable, &revoked, &l.CreatedBy, &meta); err != nil {
+		return nil, err
+	}
+	l.CreatedAt = parseTime(created)
+	l.ExpiresAt = parseTime(expires)
+	l.Renewable = renewable != 0
+	l.Revoked = revoked != 0
+	l.Meta = meta
+	l.DBUser, l.DBName = leaseMetaDB(meta)
+	return &l, nil
+}
+
+func leaseMetaDB(meta string) (user, db string) {
+	if meta == "" {
+		return "", ""
+	}
+	var m struct {
+		DBUser string `json:"db_user"`
+		DBName string `json:"db_name"`
+	}
+	if err := json.Unmarshal([]byte(meta), &m); err == nil {
+		return m.DBUser, m.DBName
+	}
+	return "", ""
+}
+
+// CreateLease inserts a lease row.
+func (s *Store) CreateLease(ctx context.Context, l *Lease) error {
+	now := s.now()
+	if l.CreatedAt.IsZero() {
+		l.CreatedAt = parseTime(now)
+	}
+	_, err := s.db.ExecContext(ctx, s.rebind(`
+		INSERT INTO leases (id, path, kind, ttl_seconds, created_at, expires_at, renewable, revoked, created_by, meta)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+		l.ID, l.Path, l.Kind, l.TTLSec, expiryText(&l.CreatedAt), expiryText(&l.ExpiresAt),
+		boolToInt(l.Renewable), boolToInt(l.Revoked), l.CreatedBy, l.Meta)
+	if err != nil {
+		return fmt.Errorf("create lease: %w", err)
+	}
+	return nil
+}
+
+// GetLease returns one lease by id.
+func (s *Store) GetLease(ctx context.Context, id string) (*Lease, error) {
+	row := s.db.QueryRowContext(ctx, s.rebind(`
+		SELECT `+leaseColumns+` FROM leases WHERE id = ?`), id)
+	l, err := scanLease(row)
+	if isNotFound(err) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get lease: %w", err)
+	}
+	return l, nil
+}
+
+// ListLeases returns leases newest first, optionally only one path's.
+func (s *Store) ListLeases(ctx context.Context, path string) ([]Lease, error) {
+	q := `SELECT ` + leaseColumns + ` FROM leases`
+	var args []any
+	if path != "" {
+		q += " WHERE path = ?"
+		args = append(args, path)
+	}
+	q += " ORDER BY created_at DESC, id ASC"
+	rows, err := s.db.QueryContext(ctx, s.rebind(q), args...)
+	if err != nil {
+		return nil, fmt.Errorf("list leases: %w", err)
+	}
+	defer rows.Close()
+	var out []Lease
+	for rows.Next() {
+		l, err := scanLease(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan lease: %w", err)
+		}
+		out = append(out, *l)
+	}
+	return out, rows.Err()
+}
+
+// RenewLease moves a lease's expiry (and its secret's, when linked).
+func (s *Store) RenewLease(ctx context.Context, id string, newExpiry time.Time) error {
+	res, err := s.db.ExecContext(ctx, s.rebind(`
+		UPDATE leases SET expires_at = ? WHERE id = ? AND revoked = 0`), expiryText(&newExpiry), id)
+	if err != nil {
+		return fmt.Errorf("renew lease: %w", err)
+	}
+	return requireRow(res)
+}
+
+// RevokeLease marks a lease revoked. The row stays: a revoked lease is
+// evidence a credential existed and was killed, like a revoked token.
+func (s *Store) RevokeLease(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, s.rebind(`
+		UPDATE leases SET revoked = 1 WHERE id = ?`), id)
+	if err != nil {
+		return fmt.Errorf("revoke lease: %w", err)
+	}
+	return requireRow(res)
+}
+
+// ExpiredLeases returns live leases whose expiry has passed by `now` —
+// the sweeper's work list.
+func (s *Store) ExpiredLeases(ctx context.Context, now time.Time) ([]Lease, error) {
+	rows, err := s.db.QueryContext(ctx, s.rebind(`
+		SELECT `+leaseColumns+`
+		FROM leases WHERE revoked = 0 AND expires_at <= ? ORDER BY expires_at ASC`), expiryText(&now))
+	if err != nil {
+		return nil, fmt.Errorf("list expired leases: %w", err)
+	}
+	defer rows.Close()
+	var out []Lease
+	for rows.Next() {
+		l, err := scanLease(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan lease: %w", err)
+		}
+		out = append(out, *l)
+	}
+	return out, rows.Err()
+}
+
+// SetSecretExpiry updates a secret's lease link/expiry in place (renew and
+// revoke act on the live row without rewriting its value or version).
+func (s *Store) SetSecretExpiry(ctx context.Context, path string, expiresAt *time.Time, leaseID string) error {
+	res, err := s.db.ExecContext(ctx, s.rebind(`
+		UPDATE secrets SET expires_at = ?, lease_id = ? WHERE path = ?`),
+		expiryText(expiresAt), leaseID, path)
+	if err != nil {
+		return fmt.Errorf("set secret expiry: %w", err)
+	}
+	return requireRow(res)
+}
+
+// ---------------------------------------------------------------------------
 // Audit
 // ---------------------------------------------------------------------------
 
@@ -1458,10 +1721,12 @@ func scanSecretMeta(rows *sql.Rows) ([]SecretMeta, error) {
 			m       SecretMeta
 			created string
 			updated string
+			expires string
 		)
-		if err := rows.Scan(&m.Path, &m.Type, &m.Version, &m.KeyID, &m.Note, &created, &updated, &m.UpdatedBy); err != nil {
+		if err := rows.Scan(&m.Path, &m.Type, &m.Version, &m.KeyID, &m.Note, &expires, &m.LeaseID, &created, &updated, &m.UpdatedBy); err != nil {
 			return nil, fmt.Errorf("scan secret meta: %w", err)
 		}
+		m.ExpiresAt = parseExpiry(expires)
 		m.CreatedAt = parseTime(created)
 		m.UpdatedAt = parseTime(updated)
 		out = append(out, m)

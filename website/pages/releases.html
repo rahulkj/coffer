@@ -23,6 +23,7 @@
             <li><a href="keyring.html#typed">Typed Credentials</a></li>
             <li><a href="keyring.html#admin">Admin &amp; Audit</a></li>
             <li><a href="keyring.html#config">Config, Env &amp; Exit Codes</a></li>
+            <li><a href="keyring.html#transit">Transit, Leases &amp; Dynamic Creds</a></li>
           </ul></details></li>
           <li><a data-page="cofferd.html" href="cofferd.html">Cofferd</a></li>
           <li><a data-page="api.html" href="api.html">API Docs</a></li>
@@ -108,6 +109,8 @@ shasum -a 256 -c SHA256SUMS --ignore-missing
       <section class="card section">
         <h2>Recent notable changes (post-v1.2.1 snapshot)</h2>
         <ul class="list-tight">
+          <li><strong>Transit, leases &amp; dynamic credentials (v1.4.0):</strong> versioned encrypt/sign-as-a-service keys that never leave the server; static-secret TTL leases (410 on expiry, renew/revoke); ephemeral Postgres roles issued per lease and dropped on revoke/expiry; audit webhook streaming (<code>COFFER_AUDIT_WEBHOOK_URL</code>). ADR 0015.</li>
+          <li><strong>Post-quantum by default (v1.4.0):</strong> every DEK wrap is now ML-KEM-1024 hybrid + AES-256-GCM (<code>pq_wrap</code> on <code>/healthz</code>); legacy wraps still open and upgrade via <code>cofferd rekey</code>. Note: pre-upgrade binaries cannot read PQ-wrapped rows — drain old replicas promptly. Ed25519 transit signatures remain classical. ADR 0014.</li>
           <li><strong>Namespaces:</strong> first-segment tenants with server-side membership (reader/writer/admin), disable switch, and CLI current-namespace (<code>keyring namespace use prod</code>, <code>--namespace</code>, <code>COFFER_NAMESPACE</code>). Additive migration with backfill; rollback via <code>COFFER_NAMESPACES=false</code>. ADR 0012.</li>
           <li><strong>Named API tokens:</strong> <code>keyring tokens create --name … --namespace … [--mode read|write] [--ttl 720h|30d|1y|never]</code> — shown once, namespace-scoped, revocable, unable to administer; omitted TTL means never expires unless the operator sets <code>COFFER_ALLOW_NEVER_TOKENS=false</code> / <code>COFFER_TOKEN_MAX_TTL</code>. Login sessions unchanged. ADR 0013.</li>
           <li><strong>CLI:</strong> <code>keyring exec --env NAME=path -- cmd</code> (child exit code propagated), <code>keyring restore --version N</code>, <code>keyring completion bash|zsh|fish</code>; server-side audit filters (<code>--action/--path/--since/--until</code>).</li>

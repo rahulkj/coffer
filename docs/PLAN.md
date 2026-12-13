@@ -26,6 +26,8 @@ Establish and maintain a complete, accurate set of Architecture Decision Records
   - `0011` Deployment, packaging, and release strategy
   - `0012` Namespaces as first-segment tenants over prefix grants (amends `0006`)
   - `0013` Named, namespace-scoped API tokens (amends `0010`)
+  - `0014` Post-quantum hybrid envelope wrapping by default (amends `0004`)
+  - `0015` Transit engine, leases, and dynamic credentials
 
 ## Phase 1 — Review and validation (short term)
 

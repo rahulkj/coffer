@@ -24,6 +24,7 @@
             <li><a href="keyring.html#typed">Typed Credentials</a></li>
             <li><a href="keyring.html#admin">Admin &amp; Audit</a></li>
             <li><a href="keyring.html#config">Config, Env &amp; Exit Codes</a></li>
+            <li><a href="keyring.html#transit">Transit, Leases &amp; Dynamic Creds</a></li>
           </ul></details></li>
           <li><a data-page="cofferd.html" href="cofferd.html">Cofferd</a></li>
           <li><a data-page="api.html" href="api.html">API Docs</a></li>
@@ -96,6 +97,9 @@
                 <tr><td><code>COFFER_ALLOW_NEVER_TOKENS</code></td><td><code>true</code></td><td><code>false</code> refuses never-expiring API tokens</td></tr>
                 <tr><td><code>COFFER_TOKEN_MAX_TTL</code></td><td>—</td><td>Longest finite API-token lifetime, e.g. <code>8760h</code>/<code>365d</code></td></tr>
                 <tr><td><code>COFFER_NAMESPACES</code></td><td><code>true</code></td><td><code>false</code> disables namespace membership enforcement (rollback)</td></tr>
+                <tr><td><code>COFFER_DYNAMIC_PG_ADMIN_URL</code></td><td>—</td><td>Admin Postgres URL enabling dynamic credentials (unset = disabled); treat like a master key</td></tr>
+                <tr><td><code>COFFER_LEASE_MAX_TTL</code></td><td><code>8760h</code></td><td>Longest lease (static TTLs + dynamic creds)</td></tr>
+                <tr><td><code>COFFER_AUDIT_WEBHOOK_URL</code></td><td>—</td><td>POST every audit entry as JSON here (async best-effort SIEM streaming; DB log stays the record)</td></tr>
                 <tr><td><code>COFFER_ADMIN_USERNAME</code></td><td><code>admin</code></td><td>Bootstrap admin name</td></tr>
                 <tr><td><code>COFFER_ADMIN_PASSWORD</code></td><td>generated</td><td>Used <strong>only</strong> when the users table is empty (printed once if generated)</td></tr>
                 <tr><td><code>COFFER_PERSONAL_NAMESPACE</code></td><td><code>true</code></td><td><code>false</code> disables the implicit <code>/users/&lt;name&gt;</code> grant</td></tr>
@@ -118,6 +122,8 @@
                 <tr><td><code>POST /api/v1/auth/tokens</code>, <code>GET/DELETE …/tokens[/{id}]</code></td><td>Named API tokens (session-only mint/revoke; value shown once)</td></tr>
                 <tr><td><code>GET/PUT/DELETE /api/v1/secrets/{path}</code></td><td>Read/write/delete; <code>?versions=N</code> reads history; <code>GET /api/v1/secrets?prefix=&amp;type=</code> lists</td></tr>
                 <tr><td><code>POST /api/v1/secrets/generate</code></td><td>Server-side mint (path in body; reveal off by default)</td></tr>
+                <tr><td><code>/api/v1/transit/{keys,encrypt,decrypt,sign,verify,rotate}</code></td><td>Versioned transit keys: encrypt/decrypt (AES) and sign/verify (Ed25519) as a service</td></tr>
+                <tr><td><code>POST /api/v1/database/creds</code> · <code>/api/v1/leases…</code></td><td>Dynamic Postgres credentials + lease registry (issue/renew/revoke, swept at expiry)</td></tr>
                 <tr><td><code>GET/POST/PATCH/DELETE /api/v1/namespaces…</code></td><td>Registry, description/disabled, members</td></tr>
                 <tr><td><code>GET/POST/PATCH/DELETE /api/v1/users…</code></td><td>Admin user management (last-admin guarded)</td></tr>
                 <tr><td><code>GET /api/v1/audit</code></td><td>Admin audit log with server-side filters</td></tr>
@@ -129,9 +135,10 @@
 
           <section id="storage" class="card section">
             <h2>Storage &amp; envelope encryption</h2>
-            <pre><code>master key ──wraps──► per-secret DEK ──encrypts──► payload   (AES-256-GCM both layers, path as AAD)</code></pre>
+            <pre><code>master key ──PQ-hybrid wraps──► per-secret DEK ──AES-256-GCM──► payload   (path as AAD)</code></pre>
+            <div class="callout"><strong>Post-quantum by default:</strong> every DEK wrap is hybrid ML-KEM-1024 (FIPS 203) + AES-256-GCM under <code>HKDF(sharedSecret ‖ masterKey)</code> — opening one requires breaking ML-KEM-1024 <em>and</em> holding the master key. <code>/healthz</code> advertises <code>pq_wrap: ml-kem-1024-hybrid-v1</code>. Legacy 60-byte wraps still open and upgrade on rewrap. (Transit Ed25519 signatures remain classical until ML-DSA reaches the Go stdlib.)</div>
             <ul class="list-tight">
-              <li>Each secret: own random 32-byte DEK, wrapped under a master key, payload sealed with the DEK. DB stores <code>wrapped_dek</code>, <code>nonce</code>, <code>ct</code>… ciphertext, <code>key_id</code>, <code>path</code> (also the AAD — moved ciphertext fails to open), plaintext <code>type</code> label + metadata only.</li>
+              <li>Each secret: own random 32-byte DEK, PQ-hybrid-wrapped under a master key (ML-KEM keypair derived from it via HKDF — operators still hold one secret), payload sealed with the DEK. DB stores <code>wrapped_dek</code> (~1.6KB PQ form; 60B legacy still readable), <code>nonce</code>, ciphertext, <code>key_id</code>, <code>path</code> (also the AAD — moved ciphertext fails to open), plaintext <code>type</code> label + metadata only.</li>
               <li>Every write appends a <code>secret_versions</code> history row in the same transaction; deleting a path deletes its history.</li>
               <li>One SQL layer for Postgres + SQLite (<code>?</code> placeholders rebound per dialect; RFC3339 text timestamps; 0/1 booleans). Schema self-applies on every boot — no migration job, rolling deploys safe.</li>
               <li>Passwords: Argon2id (64 MiB), NIST-style: length + blocklist + structural checks, no composition rules. Tokens: SHA-256 at rest.</li>
@@ -160,7 +167,7 @@ export COFFER_ACTIVE_KEY_ID=k2 COFFER_MASTER_KEY="$NEW" COFFER_OLD_KEYS="k1=$OLD
 cofferd rekey --dry-run
 cofferd rekey
 # 3. verify reads incl. --versions, then drop k1 from COFFER_OLD_KEYS</code></pre>
-            <p class="small muted">Rewrap touches only the ~60-byte wrapped DEK per row. Never re-encrypts payloads.</p>
+            <p class="small muted">Rewrap touches only the wrapped DEK per row (and upgrades legacy wraps to PQ form). Never re-encrypts payloads. Transit key blobs ride the same rewrap.</p>
           </section>
 
           <section id="health" class="card section">
@@ -174,11 +181,12 @@ cofferd rekey
           </section>
         </div>
       </div>
-    </div>
+    
       <nav class="page-nav" aria-label="Documentation flow">
         <a class="prev" href="keyring.html"><span class="label">← Previous</span>Keyring CLI</a>
         <a class="next" href="api.html"><span class="label">Next →</span>API Documentation</a>
       </nav>
+</div>
   </main>
 
   <footer class="footer"><div class="container small">Cofferd server reference • <a href="https://github.com/rahulkj/coffer" target="_blank" rel="noopener">GitHub</a> • <a href="api.html">API docs</a></div></footer>

@@ -23,6 +23,7 @@
             <li><a href="keyring.html#typed">Typed Credentials</a></li>
             <li><a href="keyring.html#admin">Admin &amp; Audit</a></li>
             <li><a href="keyring.html#config">Config, Env &amp; Exit Codes</a></li>
+            <li><a href="keyring.html#transit">Transit, Leases &amp; Dynamic Creds</a></li>
           </ul></details></li>
           <li><a data-page="cofferd.html" href="cofferd.html">Cofferd</a></li>
           <li><a data-page="api.html" href="api.html">API Docs</a></li>
@@ -252,11 +253,12 @@ flowchart TD
         </pre>
         <p class="small muted">Token scope binds even administrators (an admin's API token is a service credential, not a session); the admin bypass applies to grants and membership after it. Unregistered namespaces and one's own <code>/users/&lt;name&gt;</code> home skip the membership step.</p>
       </section>
-    </div>
+    
       <nav class="page-nav" aria-label="Documentation flow">
         <a class="prev" href="architecture.html"><span class="label">← Previous</span>Architecture & ADRs</a>
         <a class="next" href="workflows.html"><span class="label">Next →</span>Workflows</a>
       </nav>
+</div>
   </main>
 
   <footer class="footer"><div class="container small">Coffer diagrams • <a href="https://github.com/rahulkj/coffer" target="_blank" rel="noopener">GitHub</a></div></footer>

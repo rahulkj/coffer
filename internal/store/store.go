@@ -379,15 +379,70 @@ type NamespaceMember struct {
 
 // SecretMeta is a secret's non-secret metadata — everything a `keyring ls`
 // or the audit log may show without decrypting anything.
+//
+// ExpiresAt/LeaseID are the lease pair (ADR 0014): a secret under a lease
+// stops being readable at ExpiresAt (410), and LeaseID names the registry
+// row that renew/revoke act on. Zero/empty on every pre-lease row.
 type SecretMeta struct {
+	Path      string     `json:"path"`
+	Type      string     `json:"type"`
+	Version   int        `json:"version"`
+	KeyID     string     `json:"key_id"`
+	Note      string     `json:"note,omitempty"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	LeaseID   string     `json:"lease_id,omitempty"`
+	CreatedAt time.Time  `json:"created_at"`
+	UpdatedAt time.Time  `json:"updated_at"`
+	UpdatedBy string     `json:"updated_by"`
+}
+
+// Lease kinds.
+const (
+	LeaseKindStatic          = "static"
+	LeaseKindDynamicPostgres = "dynamic-postgres"
+)
+
+// Lease is one issued credential's lifecycle record: who it was issued to,
+// what it protects, and when it dies. Dynamic leases carry the ephemeral
+// database role in Meta (JSON) so revocation can find and drop it long
+// after the issuing request ended.
+type Lease struct {
+	ID        string    `json:"id"`
 	Path      string    `json:"path"`
-	Type      string    `json:"type"`
-	Version   int       `json:"version"`
-	KeyID     string    `json:"key_id"`
-	Note      string    `json:"note,omitempty"`
+	Kind      string    `json:"kind"`
+	TTLSec    int64     `json:"ttl_seconds"`
 	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
-	UpdatedBy string    `json:"updated_by"`
+	ExpiresAt time.Time `json:"expires_at"`
+	Renewable bool      `json:"renewable"`
+	Revoked   bool      `json:"revoked"`
+	CreatedBy string    `json:"created_by"`
+	Meta      string    `json:"meta,omitempty"`
+	// DBUser/DBName are decoded from Meta for dynamic leases ("" for static).
+	DBUser string `json:"db_user,omitempty"`
+	DBName string `json:"db_name,omitempty"`
+}
+
+// Transit key types.
+const (
+	TransitTypeAES     = "aes"     // AES-256-GCM encrypt/decrypt
+	TransitTypeEd25519 = "ed25519" // Ed25519 sign/verify
+)
+
+// TransitKey is a versioned transit-engine key record. The version key
+// material itself lives inside the sealed blob (Ciphertext after Open via
+// the ring) — the store only ever holds the envelope fields, exactly like
+// a Secret, and no secrets-API route can read this table.
+type TransitKey struct {
+	Path           string    `json:"path"`
+	Type           string    `json:"type"`
+	CurrentVersion int       `json:"current_version"`
+	KeyID          string    `json:"key_id"`
+	WrappedDEK     []byte    `json:"-"`
+	Nonce          []byte    `json:"-"`
+	Ciphertext     []byte    `json:"-"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
+	CreatedBy      string    `json:"created_by"`
 }
 
 // Secret is a stored record including ciphertext. It is internal to the
@@ -493,9 +548,37 @@ CREATE TABLE IF NOT EXISTS secrets (
     nonce       %[1]s NOT NULL,
     ciphertext  %[1]s NOT NULL,
     note        TEXT NOT NULL DEFAULT '',
+    expires_at  TEXT NOT NULL DEFAULT '',
+    lease_id    TEXT NOT NULL DEFAULT '',
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL,
     updated_by  TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS transit_keys (
+    path            TEXT PRIMARY KEY,
+    type            TEXT NOT NULL,
+    current_version INTEGER NOT NULL DEFAULT 1,
+    key_id          TEXT NOT NULL,
+    wrapped_dek     %[1]s NOT NULL,
+    nonce           %[1]s NOT NULL,
+    ciphertext      %[1]s NOT NULL,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    created_by      TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS leases (
+    id         TEXT PRIMARY KEY,
+    path       TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    ttl_seconds INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    renewable  INTEGER NOT NULL DEFAULT 1,
+    revoked    INTEGER NOT NULL DEFAULT 0,
+    created_by TEXT NOT NULL DEFAULT '',
+    meta       TEXT NOT NULL DEFAULT ''
 );
 
 -- Every version ever written, including the current one. The current row
@@ -538,6 +621,8 @@ CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log (at);
 CREATE INDEX IF NOT EXISTS idx_tokens_user ON tokens (user_id);
 CREATE INDEX IF NOT EXISTS idx_tokens_expires ON tokens (expires_at);
 CREATE INDEX IF NOT EXISTS idx_ns_members_user ON namespace_members (user_id);
+CREATE INDEX IF NOT EXISTS idx_leases_path ON leases (path);
+CREATE INDEX IF NOT EXISTS idx_leases_expires ON leases (expires_at, revoked);
 `, blob, autoInc)
 
 	// Postgres' default collation cannot use the primary-key btree for a
@@ -597,6 +682,14 @@ func (s *Store) Migrate(ctx context.Context) error {
 	// exactly what it was.
 	if err := s.ensureColumn(ctx, "secrets", "type", "type TEXT NOT NULL DEFAULT 'value'"); err != nil {
 		return err
+	}
+	for _, col := range []struct{ name, def string }{
+		{"expires_at", "expires_at TEXT NOT NULL DEFAULT ''"},
+		{"lease_id", "lease_id TEXT NOT NULL DEFAULT ''"},
+	} {
+		if err := s.ensureColumn(ctx, "secrets", col.name, col.def); err != nil {
+			return err
+		}
 	}
 	// The token columns arrived with named API tokens. Existing rows are
 	// sessions (kind='session', the column default) with read+write — the

@@ -28,9 +28,23 @@ $ keyring set services/api/db/password          # value read from stdin, no echo
 $ keyring get services/api/db/password --raw | psql --no-password -c 'SELECT 1' 2>/dev/null
 ```
 
-Vault-like in shape, deliberately smaller in scope: no leases, no transit
-engine, no dynamic credentials. What it does — authenticate, encrypt, grant,
+Vault-like in shape, deliberately smaller in scope. What it does —
+authenticate, encrypt (post-quantum by default), grant, lease, transit,
 audit — it does completely.
+
+---
+
+## Buy me a coffee
+
+Coffer is built and maintained in spare time. If it saves you time, you can
+say thanks with a coffee via PayPal — scan the QR code or open the link:
+
+<p align="center">
+  <a href="https://www.paypal.com/qrcodes/p2pqrc/7EN6E29H3GNPY">
+    <img src="docs/assets/paypal-qr.jpg" width="160" alt="PayPal QR code — buy me a coffee">
+  </a>
+</p>
+<p align="center"><sub><a href="https://www.paypal.com/qrcodes/p2pqrc/7EN6E29H3GNPY">paypal.com/qrcodes/p2pqrc/7EN6E29H3GNPY</a></sub></p>
 
 ---
 
@@ -356,6 +370,9 @@ Secrets:
   rotate     replace the value at an existing path
   restore    write an earlier version back as a new version
   exec       run a command with secrets in its environment
+  transit    encrypt/decrypt/sign with keys that never leave the server
+  database   dynamic database credentials (ephemeral leased roles)
+  leases     list, renew and revoke credential leases
   export     write every secret you can read to one document
   import     write a document's secrets into the store
 
@@ -573,6 +590,57 @@ disagree with forever tokens can refuse them
 (`COFFER_ALLOW_NEVER_TOKENS=false`) or cap finite ones
 (`COFFER_TOKEN_MAX_TTL=8760h`); `keyring tokens list --never` and the
 `coffer_tokens_never_expiring` metric keep the ones that exist visible.
+
+### Transit, leases, and dynamic credentials
+
+**Transit** is encrypt/sign-as-a-service: keys live server-side (sealed
+in a dedicated table no secrets route can read), and applications ask
+Coffer to transform data instead of holding keys themselves. Keys are
+versioned (`v2:<base64>` ciphertexts); rotation appends a version and
+old versions keep decrypting.
+
+```sh
+keyring transit create /transit/prod/deploy-key --type aes
+printf 'payload' | keyring transit encrypt /transit/prod/deploy-key
+keyring transit decrypt /transit/prod/deploy-key --ciphertext 'v1:…'
+keyring transit create /transit/prod/signing --type ed25519
+keyring transit sign /transit/prod/signing --message 'release-1.3.0'
+keyring transit verify /transit/prod/signing --message 'release-1.3.0' --signature 'v1:…'
+keyring transit rotate /transit/prod/deploy-key
+```
+
+Encrypt/sign need write; decrypt/verify need read — each is audited
+(`transit.*`). Symmetric transit encryption is AES-256-GCM; signatures
+are Ed25519 (classical today — see the PQ note under
+[How secrets are stored](#how-secrets-are-stored)).
+
+**Leases** give any credential a lifecycle. Static secrets take a TTL
+at write time and answer `410` after it; renew/revoke act without
+rewriting values:
+
+```sh
+printf 'x' | keyring set db/password --ttl 720h
+keyring leases list
+keyring leases renew <lease-id> --ttl 24h
+keyring leases revoke <lease-id> --force
+```
+
+**Dynamic credentials** mint an ephemeral Postgres role per issuance,
+stored as a leased secret at your path; expiry or revoke drops the role
+and deletes the secret. Requires an admin connection
+(`COFFER_DYNAMIC_PG_ADMIN_URL` — treat it like a master key; the feature
+is off without it):
+
+```sh
+DBPASS=$(keyring database creds db/app --ttl 1h 2>/dev/null)   # username on stderr, expiry in the lease
+keyring get db/app --field username
+keyring leases revoke <lease-id> --force   # role dropped, secret deleted
+```
+
+A sweeper enforces expiries every 30s; the role's `VALID UNTIL` is the
+backstop while the server is down. Audit entries can optionally stream
+to a SIEM via `COFFER_AUDIT_WEBHOOK_URL` (async best-effort POSTs; the
+database log remains the system of record).
 
 ### Backup and restore: `export` and `import`
 
@@ -856,6 +924,9 @@ cofferd -version        print version
 | `COFFER_ALLOW_NEVER_TOKENS` | `true` | `false` refuses API tokens that never expire |
 | `COFFER_TOKEN_MAX_TTL` | — | longest finite API-token lifetime, e.g. `8760h` or `365d` |
 | `COFFER_NAMESPACES` | `true` | `false` turns off namespace membership enforcement |
+| `COFFER_DYNAMIC_PG_ADMIN_URL` | — | admin Postgres URL enabling dynamic credentials (treat like a master key) |
+| `COFFER_LEASE_MAX_TTL` | `8760h` | longest lease (static TTL secrets + dynamic creds) |
+| `COFFER_AUDIT_WEBHOOK_URL` | — | POST every audit entry here as JSON (best-effort async SIEM streaming) |
 | `COFFER_ADMIN_USERNAME` | `admin` | bootstrap admin username |
 | `COFFER_ADMIN_PASSWORD` | generated | used **only** when the users table is empty |
 | `COFFER_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
@@ -877,6 +948,9 @@ cofferd -version        print version
 | `GET/POST /api/v1/namespaces` | list/register namespaces (create is admin) |
 | `GET/PATCH/DELETE /api/v1/namespaces/{ns}` | inspect, disable, or delete a namespace |
 | `GET/POST/DELETE /api/v1/namespaces/{ns}/members[/{user}]` | namespace membership |
+| `POST /api/v1/transit/{keys,encrypt,decrypt,sign,verify,rotate}` | transit engine (versioned encrypt/sign-as-a-service) |
+| `POST /api/v1/database/creds` | issue an ephemeral Postgres role under a lease |
+| `GET /api/v1/leases[/{id}]`, `POST …/renew`, `DELETE …/{id}` | lease registry: list, renew, revoke |
 | `GET`, `PUT`, `DELETE /api/v1/secrets/<path>` | read, write, delete |
 | `GET /api/v1/secrets/<path>?versions=N` | the current value and its last `N` versions |
 | `GET /api/v1/secrets?prefix=/&type=database` | list, optionally narrowed to one type |
@@ -956,20 +1030,28 @@ when `COFFER_HEALTH_URL` is unset.
 
 ## How secrets are stored
 
-**Envelope encryption**, AES-256-GCM at both layers:
+**Envelope encryption with post-quantum wrapping by default:**
 
 ```
-master key ──wraps──► per-secret DEK ──encrypts──► payload
+master key ──PQ-hybrid wraps──► per-secret DEK ──AES-256-GCM──► payload
 ```
 
 Each secret gets its own random 32-byte data encryption key (DEK). The DEK is
 wrapped with one of the server's master keys; the payload is encrypted with
-the DEK. The database stores:
+the DEK. The wrap is **hybrid ML-KEM-1024 (FIPS 203) + AES-256-GCM**: the DEK
+is sealed under `HKDF(sharedSecret ‖ masterKey)`, so opening it requires
+breaking ML-KEM-1024 *and* holding the master key — a
+harvest-now-decrypt-later adversary with a stolen database and a future
+quantum computer still gets nothing without the key. The ML-KEM keypair is
+deterministically derived from the master key (HKDF), so operators still hold
+exactly one secret. (`/healthz` advertises `pq_wrap: ml-kem-1024-hybrid-v1`.)
+The database stores:
 
 ```sql
-wrapped_dek   -- 60 bytes: nonce + wrapped DEK + GCM tag
+wrapped_dek   -- 1629 bytes PQ hybrid (ML-KEM ct + nonce + wrapped DEK + tag);
+              -- 60-byte legacy AES wraps still open and upgrade on rewrap
 nonce         -- 12 bytes
-ciphertext    -- payload
+ciphertext    -- payload (AES-256-GCM under the DEK: 128-bit PQ security level)
 key_id        -- which master key wrapped this DEK
 path          -- the path, also as AAD
 type          -- plaintext label: value, password, database, certificate, ...
@@ -998,8 +1080,15 @@ Consequences worth knowing:
 
 * **A stolen database alone is useless.** Ciphertext plus a wrapped DEK and
   no master key is a file of random bytes.
-* **Rotation is cheap.** Changing the master key rewraps ~60 bytes per row
-  instead of re-encrypting every payload — `Ring.Rewrap` does exactly that.
+* **Rotation is cheap.** Changing the master key rewraps the DEK per row
+  instead of re-encrypting every payload — `Ring.Rewrap` does exactly that,
+  and upgrades any remaining legacy wraps to PQ form on the way.
+* **Quantum posture, stated plainly.** Envelope wraps: ML-KEM-1024 hybrid by
+  default (above). Transit symmetric encryption: AES-256-GCM (128-bit PQ
+  level). Transit *signatures* are Ed25519 — classical, not PQ-resistant —
+  until ML-DSA is available from the Go standard library; verify-heavy or
+  long-lived-signature users should treat Ed25519 transit keys as
+  transitional. This is a cryptographic posture, not a formal certification.
 * **The path is authenticated.** Both GCM invocations take the path as
   additional authenticated data (AAD), so a ciphertext moved to a different
   path fails to open. An attacker with write access to the database cannot

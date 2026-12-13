@@ -556,7 +556,7 @@ func cmdImport(fs *flag.FlagSet, args []string) error {
 
 	written, updated := 0, 0
 	for i, s := range doc.Secrets {
-		saved, readable, err := putValue(client, s.Path, s.Type, s.Value, s.Note)
+		saved, readable, err := putValue(client, s.Path, s.Type, s.Value, s.Note, nil)
 		if err != nil {
 			// Stop, and say exactly how far it got. Continuing would apply
 			// the rest of a document whose earlier half is already committed,

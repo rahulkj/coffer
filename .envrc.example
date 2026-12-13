@@ -102,6 +102,13 @@ export COFFER_TOKEN_TTL=12h
 # finite lifetimes. Defaults allow never-expiring and impose no cap.
 # export COFFER_ALLOW_NEVER_TOKENS=false
 # export COFFER_TOKEN_MAX_TTL=8760h
+# Dynamic Postgres credentials: an ADMIN connection string for the target
+# database (treat it like a master key). Unset disables the feature.
+# export COFFER_DYNAMIC_PG_ADMIN_URL='postgres://coffer-admin:change-me@db:5432/appdb?sslmode=require'
+# Longest lease (static TTLs + dynamic creds). Default 8760h.
+# export COFFER_LEASE_MAX_TTL=8760h
+# Stream audit entries as JSON POSTs to a SIEM endpoint (best-effort).
+# export COFFER_AUDIT_WEBHOOK_URL='https://siem.example.com/coffer-audit'
 # Namespace membership enforcement (default on); "false" is the rollback.
 # export COFFER_NAMESPACES=false
 export COFFER_LOG_LEVEL=info

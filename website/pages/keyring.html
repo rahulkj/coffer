@@ -24,6 +24,7 @@
             <li><a href="keyring.html#typed">Typed Credentials</a></li>
             <li><a href="keyring.html#admin">Admin &amp; Audit</a></li>
             <li><a href="keyring.html#config">Config, Env &amp; Exit Codes</a></li>
+            <li><a href="keyring.html#transit">Transit, Leases &amp; Dynamic Creds</a></li>
           </ul></details></li>
           <li><a data-page="cofferd.html" href="cofferd.html">Cofferd</a></li>
           <li><a data-page="api.html" href="api.html">API Docs</a></li>
@@ -57,6 +58,7 @@
             <li><a href="#namespaces">Namespaces</a></li>
             <li><a href="#tokens">API tokens</a></li>
             <li><a href="#flags">Flags &amp; aliases</a></li>
+            <li><a href="#transit">Transit, leases &amp; dynamic</a></li>
             <li><a href="#typed">Typed credentials</a></li>
             <li><a href="#admin">Administration</a></li>
             <li><a href="#config">Config, env &amp; exit codes</a></li>
@@ -137,6 +139,30 @@ keyring get /prod/db/password --versions 5 --quiet</code></pre>
             <p class="small muted">API tokens authenticate as their creator, intersected with namespace+mode, and can never administer or mint. Login sessions are separate and stay <code>COFFER_TOKEN_TTL</code>-bounded. See <a href="advanced.html">Advanced → Tokens</a>.</p>
           </section>
 
+          <section id="transit" class="card section">
+            <h2>Transit, leases &amp; dynamic credentials</h2>
+            <div class="table-wrap"><table>
+              <thead><tr><th>Command</th><th>What it does</th><th>Key flags</th></tr></thead>
+              <tbody>
+                <tr><td><code>transit create &lt;path&gt;</code></td><td>Versioned server-side key (material never leaves the server)</td><td><code>--type aes|ed25519</code></td></tr>
+                <tr><td><code>transit encrypt &lt;path&gt;</code></td><td>Encrypt → <code>v&lt;n&gt;:&lt;base64&gt;</code> on stdout (write-authorized)</td><td><code>--plaintext</code>, <code>--file/-i</code>, stdin, <code>--version</code></td></tr>
+                <tr><td><code>transit decrypt &lt;path&gt;</code></td><td>Decrypt a versioned ciphertext (read-authorized, audited)</td><td><code>--ciphertext</code> or stdin</td></tr>
+                <tr><td><code>transit sign / verify</code></td><td>Ed25519 signatures; verify exits non-zero when invalid</td><td><code>--message</code>, <code>--file/-i</code>, <code>--signature</code>, <code>--version</code></td></tr>
+                <tr><td><code>transit rotate &lt;path&gt;</code></td><td>Append a key version; old versions keep decrypting/verifying</td><td>—</td></tr>
+                <tr><td><code>transit list/show/delete</code></td><td>Metadata only (never material); delete is final for its ciphertexts</td><td><code>--prefix/-P</code>, <code>--force</code></td></tr>
+                <tr><td><code>set … --ttl DUR</code></td><td>Lease a static secret: reads expire with 410; prints lease id + expiry</td><td><code>--ttl 720h|30d|1y</code></td></tr>
+                <tr><td><code>leases list/show/renew/revoke</code></td><td>Lease registry for static + dynamic credentials</td><td><code>--path</code>, <code>--ttl</code>, <code>--force</code></td></tr>
+                <tr><td><code>database creds &lt;path&gt;</code></td><td>Ephemeral Postgres role under a lease; password → stdout once, username/expiry → stderr</td><td><code>--ttl</code> (default 1h), <code>--database</code></td></tr>
+              </tbody>
+            </table></div>
+<pre><code>keyring transit create /transit/prod/deploy-key --type aes
+printf 'payload' | keyring transit encrypt /transit/prod/deploy-key
+keyring transit decrypt /transit/prod/deploy-key --ciphertext 'v1:…'
+keyring database creds db/app --ttl 1h
+keyring leases revoke &lt;lease-id&gt; --force   # role dropped, secret deleted</code></pre>
+            <p class="small muted">Every new DEK wrap is post-quantum by default (ML-KEM-1024 hybrid, FIPS 203 — see <a href="cofferd.html#storage">storage</a>). Transit signatures are Ed25519 (classical) until ML-DSA lands in Go; symmetric transit encryption is AES-256-GCM.</p>
+          </section>
+
           <section id="flags" class="card section">
             <h2>Flags &amp; aliases</h2>
             <p>Global flags work before or after the sub-command: <code>--json/-j</code>, <code>--server</code> (URL), <code>--no-color/-C</code>, <code>--version</code>. <code>--namespace</code> is global only <em>before</em> the sub-command (after it, the name belongs to the command — e.g. <code>tokens create --namespace</code>). Most per-command flags have short aliases (<code>-r</code> raw/recursive, <code>-f</code> field/force, <code>-y</code> force, <code>-e</code> env/enable/if-exists…) — the mapping is context-dependent by command; run <code>keyring &lt;command&gt; --help</code> for the exact set. <code>passgen</code>, <code>rotate</code>, <code>certgen</code>, <code>export</code>/<code>import</code> intentionally carry only the aliases scripts type.</p>
@@ -214,11 +240,12 @@ keyring audit -f     # follow</code></pre>
           </section>
         </div>
       </div>
-    </div>
+    
       <nav class="page-nav" aria-label="Documentation flow">
         <a class="prev" href="getting-started.html"><span class="label">← Previous</span>Getting Started</a>
         <a class="next" href="cofferd.html"><span class="label">Next →</span>Cofferd Server</a>
       </nav>
+</div>
   </main>
 
   <footer class="footer"><div class="container small">Keyring CLI reference • <a href="https://github.com/rahulkj/coffer" target="_blank" rel="noopener">GitHub</a> • <a href="https://github.com/rahulkj/coffer/blob/main/README.md" target="_blank" rel="noopener">README (source)</a></div></footer>

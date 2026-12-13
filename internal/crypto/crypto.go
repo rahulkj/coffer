@@ -1,15 +1,21 @@
 // Package crypto is the only place plaintext secret material exists outside a
 // request, and the only place it is turned into bytes for storage.
 //
-// The scheme is envelope encryption, AES-256-GCM at both layers:
+// The scheme is envelope encryption:
 //
 //	master key ──wraps──► per-secret DEK ──encrypts──► payload
 //
-// Each secret gets its own random 32-byte data encryption key (DEK). The DEK
-// is wrapped with one of the server's master keys; the payload is encrypted
-// with the DEK. A stolen database alone is therefore useless, and rotating
-// the master key rewraps 60 bytes per row instead of re-encrypting every
-// payload.
+// Each secret gets its own random 32-byte data encryption key (DEK); the
+// payload is AES-256-GCM under the DEK. The DEK wrap is post-quantum by
+// default: a hybrid ML-KEM-1024 (FIPS 203) encapsulation plus AES-256-GCM
+// under HKDF(sharedSecret ‖ masterKey), so opening a wrap requires both
+// breaking ML-KEM-1024 and holding the symmetric master key — a
+// harvest-now-decrypt-later adversary with a future quantum computer and
+// a stolen database (but no master key) still gets nothing. Wraps written
+// before this scheme (60-byte AES-GCM wraps) remain readable and are
+// upgraded by Rewrap; Seal always writes the PQ form. A stolen database
+// alone is therefore useless, and rotating the master key rewraps ~1.6KB
+// per row instead of re-encrypting every payload.
 //
 // Both AES-GCM invocations take the secret's path as additional authenticated
 // data (AAD). GCM authenticates the AAD, so a ciphertext moved to a different
@@ -24,7 +30,10 @@ package crypto
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hkdf"
+	"crypto/mlkem"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
@@ -36,8 +45,19 @@ const (
 	KeySize = 32
 	// NonceSize is the GCM-standard 96-bit nonce.
 	NonceSize = 12
-	// WrappedDEKSize is nonce + wrapped DEK + GCM tag.
-	WrappedDEKSize = NonceSize + KeySize + 16
+	// LegacyWrappedDEKSize is the pre-PQ wrap: nonce + wrapped DEK + tag.
+	LegacyWrappedDEKSize = NonceSize + KeySize + 16
+	// PQWrappedDEKSize is the post-quantum hybrid wrap: version byte +
+	// ML-KEM-1024 ciphertext + nonce + wrapped DEK + tag.
+	PQWrappedDEKSize = 1 + 1568 + NonceSize + KeySize + 16
+	// WrappedDEKSize is the wrap Seal writes today (the PQ form). Kept as
+	// the canonical name; LegacyWrappedDEKSize stays readable forever.
+	WrappedDEKSize = PQWrappedDEKSize
+
+	// pqWrapVersion tags the PQ wrap format. Discrimination between the
+	// legacy and PQ forms is by total length (60 vs 1629 are unambiguous);
+	// the byte additionally versions the PQ construction itself.
+	pqWrapVersion = 0x01
 )
 
 var (
@@ -53,12 +73,47 @@ var (
 // keys can stay configured for reading while a newer one signs.
 type KeyID = string
 
+// keyEntry is one master key in every form the ring needs it: the raw
+// bytes (HKDF inputs), the legacy AES-GCM AEAD, and the ML-KEM-1024
+// keypair derived deterministically from the raw bytes — derivation, not
+// storage, so COFFER_MASTER_KEY remains the only secret an operator holds.
+type keyEntry struct {
+	raw  []byte
+	aead cipher.AEAD
+	pqDK *mlkem.DecapsulationKey1024
+	pqEK *mlkem.EncapsulationKey1024
+}
+
 // Ring holds the active master key and any older ones still needed to
 // decrypt.
 type Ring struct {
 	activeID KeyID
-	keys     map[KeyID]cipher.AEAD
+	keys     map[KeyID]keyEntry
 }
+
+func entryFromBytes(raw []byte) (keyEntry, error) {
+	block, err := aes.NewCipher(raw)
+	if err != nil {
+		return keyEntry{}, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return keyEntry{}, err
+	}
+	seed, err := hkdf.Key(sha256.New, raw, nil, "coffer/ml-kem-1024-seed/v1", 64)
+	if err != nil {
+		return keyEntry{}, err
+	}
+	dk, err := mlkem.NewDecapsulationKey1024(seed)
+	zero(seed)
+	if err != nil {
+		return keyEntry{}, err
+	}
+	return keyEntry{raw: append([]byte(nil), raw...), aead: gcm, pqDK: dk, pqEK: dk.EncapsulationKey()}, nil
+}
+
+// PQWrapFormat names the wrap Seal writes, for health/advertising surfaces.
+const PQWrapFormat = "ml-kem-1024-hybrid-v1"
 
 // NewRing builds a Ring from a base64 active key and any older keys.
 //
@@ -72,12 +127,16 @@ func NewRing(activeID KeyID, activeB64 string, old map[KeyID]string) (*Ring, err
 	if activeB64 == "" {
 		return nil, fmt.Errorf("%w: COFFER_MASTER_KEY is empty", ErrNoActiveKey)
 	}
-	active, err := gcmFromB64(activeB64)
+	activeRaw, err := decodeKey(activeB64)
+	if err != nil {
+		return nil, fmt.Errorf("active key %q: %w", activeID, err)
+	}
+	active, err := entryFromBytes(activeRaw)
 	if err != nil {
 		return nil, fmt.Errorf("active key %q: %w", activeID, err)
 	}
 
-	keys := map[KeyID]cipher.AEAD{activeID: active}
+	keys := map[KeyID]keyEntry{activeID: active}
 	for id, b64 := range old {
 		if id == "" {
 			return nil, ErrKeyID
@@ -88,25 +147,17 @@ func NewRing(activeID KeyID, activeB64 string, old map[KeyID]string) (*Ring, err
 			// operator believes they have two keys when they have one.
 			return nil, fmt.Errorf("key %q is listed as both active and old", id)
 		}
-		g, err := gcmFromB64(b64)
+		raw, err := decodeKey(b64)
 		if err != nil {
 			return nil, fmt.Errorf("old key %q: %w", id, err)
 		}
-		keys[id] = g
+		entry, err := entryFromBytes(raw)
+		if err != nil {
+			return nil, fmt.Errorf("old key %q: %w", id, err)
+		}
+		keys[id] = entry
 	}
 	return &Ring{activeID: activeID, keys: keys}, nil
-}
-
-func gcmFromB64(b64 string) (cipher.AEAD, error) {
-	key, err := decodeKey(b64)
-	if err != nil {
-		return nil, err
-	}
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	return cipher.NewGCM(block)
 }
 
 func decodeKey(b64 string) ([]byte, error) {
@@ -192,7 +243,7 @@ func (r *Ring) Seal(path string, plaintext []byte) (wrappedDEK, nonce, ciphertex
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	masterGCM, err := r.aeadFor(r.activeID)
+	active, err := r.entryFor(r.activeID)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -201,11 +252,11 @@ func (r *Ring) Seal(path string, plaintext []byte) (wrappedDEK, nonce, ciphertex
 	// the path and key id by the AAD — so neither layer can be replayed
 	// against the other.
 	//
-	// The DEK is wrapped BY the master key; the payload is encrypted BY the
-	// DEK. Getting these the wrong way round would encrypt the payload with
-	// the master key and leave the DEK in clear, which is exactly the
-	// non-envelope this package exists to avoid.
-	wrappedDEK, err = seal(masterGCM, dek, aad(path, r.activeID))
+	// The DEK is wrapped BY the master key (PQ-hybrid, see wrapDEK); the
+	// payload is encrypted BY the DEK. Getting these the wrong way round
+	// would encrypt the payload with the master key and leave the DEK in
+	// clear, which is exactly the non-envelope this package exists to avoid.
+	wrappedDEK, err = wrapDEK(active, r.activeID, path, dek)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -218,13 +269,14 @@ func (r *Ring) Seal(path string, plaintext []byte) (wrappedDEK, nonce, ciphertex
 }
 
 // Open decrypts a payload, unwrapping its DEK with whichever configured key
-// wrote it.
+// wrote it. Both wrap formats are accepted (legacy by length, PQ by
+// length+version), so pre-PQ rows keep reading until Rewrap upgrades them.
 func (r *Ring) Open(keyID KeyID, path string, wrappedDEK, nonce, ciphertext []byte) ([]byte, error) {
-	gcm, err := r.aeadFor(keyID)
+	entry, err := r.entryFor(keyID)
 	if err != nil {
 		return nil, err
 	}
-	dek, err := unwrapDEK(gcm, path, keyID, wrappedDEK)
+	dek, err := unwrapDEK(entry, keyID, path, wrappedDEK)
 	if err != nil {
 		return nil, err
 	}
@@ -239,55 +291,131 @@ func (r *Ring) Open(keyID KeyID, path string, wrappedDEK, nonce, ciphertext []by
 
 // Rewrap re-encrypts an existing DEK under the active key without touching
 // the payload. This is the point of the envelope: rotating the master key
-// rewrites WrappedDEKSize bytes per row instead of every payload.
+// rewrites the wrap per row instead of every payload.
 //
-// Returns the key id to store and the new wrapped DEK. A row already under
-// the active key is returned unchanged.
+// Returns the key id to store and the new wrapped DEK. A row already in PQ
+// form under the active key is returned unchanged; a legacy-format row
+// under the active key is upgraded in place (same key id, PQ wrap), so
+// `cofferd rekey` can migrate a whole store to PQ wraps after upgrade.
 func (r *Ring) Rewrap(oldKeyID KeyID, path string, wrappedDEK []byte) (KeyID, []byte, error) {
-	if oldKeyID == r.activeID {
+	if oldKeyID == r.activeID && isPQFormat(wrappedDEK) {
 		return oldKeyID, wrappedDEK, nil
 	}
-	oldGCM, err := r.aeadFor(oldKeyID)
+	oldEntry, err := r.entryFor(oldKeyID)
 	if err != nil {
 		return "", nil, err
 	}
-	dek, err := unwrapDEK(oldGCM, path, oldKeyID, wrappedDEK)
+	dek, err := unwrapDEK(oldEntry, oldKeyID, path, wrappedDEK)
 	if err != nil {
 		return "", nil, err
 	}
 	defer zero(dek)
 
-	activeGCM, err := r.aeadFor(r.activeID)
+	active, err := r.entryFor(r.activeID)
 	if err != nil {
 		return "", nil, err
 	}
-	// Re-wrap the same DEK under the new master key: only the outer layer
+	// Re-wrap the same DEK under the active key: only the outer layer
 	// changes, which is the entire reason the envelope exists.
-	newWrapped, err := seal(activeGCM, dek, aad(path, r.activeID))
+	newWrapped, err := wrapDEK(active, r.activeID, path, dek)
 	if err != nil {
 		return "", nil, err
 	}
 	return r.activeID, newWrapped, nil
 }
 
-// aeadFor returns the AEAD for a configured key, or ErrUnknownKey.
-func (r *Ring) aeadFor(keyID KeyID) (cipher.AEAD, error) {
+// entryFor returns a configured key's full entry, or ErrUnknownKey.
+func (r *Ring) entryFor(keyID KeyID) (keyEntry, error) {
 	if keyID == "" {
-		return nil, ErrKeyID
+		return keyEntry{}, ErrKeyID
 	}
-	gcm, ok := r.keys[keyID]
+	e, ok := r.keys[keyID]
 	if !ok {
-		return nil, fmt.Errorf("%w: %s", ErrUnknownKey, keyID)
+		return keyEntry{}, fmt.Errorf("%w: %s", ErrUnknownKey, keyID)
 	}
-	return gcm, nil
+	return e, nil
 }
 
-// unwrapDEK recovers a DEK from nonce || ciphertext under a master key.
-func unwrapDEK(master cipher.AEAD, path, keyID string, wrappedDEK []byte) ([]byte, error) {
-	if len(wrappedDEK) != WrappedDEKSize {
-		return nil, fmt.Errorf("%w (got %d, want %d)", ErrCorruptDEK, len(wrappedDEK), WrappedDEKSize)
+// isPQFormat reports whether wrapped is a PQ hybrid wrap. Length is the
+// discriminator (60 legacy vs 1629 PQ — a legacy nonce whose first byte
+// happens to be 0x01 is still 60 bytes and still legacy).
+func isPQFormat(wrapped []byte) bool {
+	return len(wrapped) == PQWrappedDEKSize && wrapped[0] == pqWrapVersion
+}
+
+// wrapDEK wraps dek for storage: ML-KEM-1024 encapsulation to the master
+// key's derived encapsulation key, then AES-256-GCM under
+// KEK = HKDF-SHA256(sharedSecret ‖ masterKey, "coffer/pqwrap/v1/"+keyID).
+// Requiring both factors is the hybrid property: breaking ML-KEM alone
+// (a future cryptanalytic surprise) still leaves the symmetric layer,
+// and stealing the master key alone still leaves the KEM layer.
+func wrapDEK(entry keyEntry, keyID, path string, dek []byte) ([]byte, error) {
+	shared, kemCT := entry.pqEK.Encapsulate()
+	kek, err := pqKEK(shared, entry.raw, keyID)
+	if err != nil {
+		return nil, err
 	}
-	return open(master, wrappedDEK[:NonceSize], wrappedDEK[NonceSize:], aad(path, keyID))
+	defer zero(shared)
+	defer zero(kek)
+	gcm, err := newGCM(kek)
+	if err != nil {
+		return nil, err
+	}
+	sealed, err := seal(gcm, dek, pqAAD(path, keyID))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, 0, 1+len(kemCT)+len(sealed))
+	out = append(out, pqWrapVersion)
+	out = append(out, kemCT...)
+	out = append(out, sealed...)
+	return out, nil
+}
+
+func pqKEK(shared, master []byte, keyID string) ([]byte, error) {
+	secret := make([]byte, 0, len(shared)+len(master))
+	secret = append(secret, shared...)
+	secret = append(secret, master...)
+	defer zero(secret)
+	return hkdf.Key(sha256.New, secret, nil, "coffer/pqwrap/v1/"+keyID, KeySize)
+}
+
+func pqAAD(path, keyID string) []byte {
+	b := make([]byte, 0, 32)
+	b = append(b, "coffer/pqwrap/v1"...)
+	b = append(b, aad(path, keyID)...)
+	return b
+}
+
+// unwrapDEK recovers a DEK from either wrap format under a master key.
+func unwrapDEK(entry keyEntry, keyID, path string, wrappedDEK []byte) ([]byte, error) {
+	switch {
+	case isPQFormat(wrappedDEK):
+		kemCT := wrappedDEK[1 : 1+1568]
+		rest := wrappedDEK[1+1568:]
+		shared, err := entry.pqDK.Decapsulate(kemCT)
+		if err != nil {
+			return nil, ErrDecrypt
+		}
+		defer zero(shared)
+		kek, err := pqKEK(shared, entry.raw, keyID)
+		if err != nil {
+			return nil, err
+		}
+		defer zero(kek)
+		gcm, err := newGCM(kek)
+		if err != nil {
+			return nil, err
+		}
+		if len(rest) < NonceSize {
+			return nil, ErrCorruptDEK
+		}
+		return open(gcm, rest[:NonceSize], rest[NonceSize:], pqAAD(path, keyID))
+	case len(wrappedDEK) == LegacyWrappedDEKSize:
+		return open(entry.aead, wrappedDEK[:NonceSize], wrappedDEK[NonceSize:], aad(path, keyID))
+	default:
+		return nil, fmt.Errorf("%w (got %d bytes, want %d legacy or %d PQ)", ErrCorruptDEK, len(wrappedDEK), LegacyWrappedDEKSize, PQWrappedDEKSize)
+	}
 }
 
 // seal encrypts plaintext under g with a fresh random nonce and returns

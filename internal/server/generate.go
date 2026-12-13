@@ -253,6 +253,13 @@ func (s *Server) handleGenerateSecret(w http.ResponseWriter, r *http.Request) {
 		Nonce:      nonce,
 		Ciphertext: ciphertext,
 	}
+	// A generate replaces the value, not its lease: carry the existing
+	// expiry forward (the note already travels; a lease is the same kind
+	// of metadata a rotation must not silently drop).
+	if existing != nil {
+		sec.ExpiresAt = existing.ExpiresAt
+		sec.LeaseID = existing.LeaseID
+	}
 	if err := s.store.PutSecret(r.Context(), sec, u.Username); err != nil {
 		s.log.Error("put secret failed", "err", err, "path", path)
 		writeError(w, http.StatusInternalServerError, "internal error")
@@ -284,6 +291,8 @@ func (s *Server) handleGenerateSecret(w http.ResponseWriter, r *http.Request) {
 			Type:      sec.Type,
 			Version:   sec.Version,
 			Note:      sec.Note,
+			ExpiresAt: sec.ExpiresAt,
+			LeaseID:   sec.LeaseID,
 			CreatedAt: sec.CreatedAt,
 			UpdatedAt: sec.UpdatedAt,
 			UpdatedBy: sec.UpdatedBy,

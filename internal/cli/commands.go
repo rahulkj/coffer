@@ -135,6 +135,22 @@ var commands = []command{
 		"keyring rotate /prod/tls/leaf --ca-path /prod/tls/ca   # re-sign with a CA held in Coffer",
 	}},
 
+	{"transit", "encrypt/decrypt/sign with keys that never leave the server", cmdTransit, false, []string{
+		"keyring transit create /transit/prod/deploy-key --type aes",
+		"printf 'payload' | keyring transit encrypt /transit/prod/deploy-key",
+		"keyring transit decrypt /transit/prod/deploy-key --ciphertext 'v1:…'",
+		"keyring transit sign /transit/prod/signing --message 'release-1.3.0'",
+		"keyring transit rotate /transit/prod/deploy-key",
+	}},
+	{"database", "dynamic database credentials (ephemeral leased roles)", cmdDatabase, false, []string{
+		"keyring database creds db/prod --ttl 1h",
+		"DBPASS=$(keyring database creds db/prod --ttl 1h 2>/dev/null)",
+	}},
+	{"leases", "list, renew and revoke credential leases", cmdLeases, false, []string{
+		"keyring leases list",
+		"keyring leases renew <lease-id> --ttl 720h",
+		"keyring leases revoke <lease-id> --force",
+	}},
 	{"export", "write every secret you can read to one document", cmdExport, false, []string{
 		"keyring export --out backup.json --force          # a backup: 0600, plaintext",
 		"keyring export --prefix /team_a --format yaml --out team_a.yaml --force",
@@ -364,7 +380,7 @@ func isSession(name string) bool {
 
 func isSecret(name string) bool {
 	switch name {
-	case "set", "get", "rm", "ls", "find", "certgen", "rotate", "export", "import", "namespace", "exec", "restore":
+	case "set", "get", "rm", "ls", "find", "certgen", "rotate", "export", "import", "namespace", "exec", "restore", "transit", "database", "leases":
 		return true
 	}
 	return false

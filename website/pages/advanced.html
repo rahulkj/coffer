@@ -24,6 +24,7 @@
             <li><a href="keyring.html#typed">Typed Credentials</a></li>
             <li><a href="keyring.html#admin">Admin &amp; Audit</a></li>
             <li><a href="keyring.html#config">Config, Env &amp; Exit Codes</a></li>
+            <li><a href="keyring.html#transit">Transit, Leases &amp; Dynamic Creds</a></li>
           </ul></details></li>
           <li><a data-page="cofferd.html" href="cofferd.html">Cofferd</a></li>
           <li><a data-page="api.html" href="api.html">API Docs</a></li>
@@ -55,6 +56,8 @@
             <li><a href="#authz">Authorization model</a></li>
             <li><a href="#namespaces">Namespaces deep-dive</a></li>
             <li><a href="#tokens">Token policy</a></li>
+            <li><a href="#transit">Transit, leases &amp; dynamic</a></li>
+            <li><a href="#pq">Post-quantum posture</a></li>
             <li><a href="#typed">Typed credentials</a></li>
             <li><a href="#generate">Generate &amp; rotate</a></li>
             <li><a href="#audit">Audit</a></li>
@@ -115,6 +118,33 @@ keyring users grant alice --grant /services/api/db:read   # narrower wins for /s
               </tbody>
             </table></div>
             <p>“Never expires” is safe only with its guardrails (ADR 0013): name required, namespace scope required, scope ⊆ creator’s access, session-only mint/revoke, <code>token.create/revoke</code> audit verbs, <code>coffer_tokens_never_expiring</code> metric, and <code>keyring tokens list --never</code> for inventory. Operators can refuse forever tokens (<code>COFFER_ALLOW_NEVER_TOKENS=false</code>) or cap finite ones (<code>COFFER_TOKEN_MAX_TTL</code>). Storage is hash-only; never-expiry is a flag plus a far-future sentinel (the column stays <code>NOT NULL</code> across both dialects). Effective access is re-evaluated per request — revoking a grant cuts the token immediately.</p>
+          </section>
+
+          <section id="transit" class="card section">
+            <h2>Transit, leases &amp; dynamic credentials</h2>
+            <h3>Transit engine</h3>
+            <ul class="list-tight">
+              <li>Keys live in a dedicated sealed table — no secrets-API route can read key material, and <code>transit show</code> returns metadata only. Applications encrypt/sign through Coffer and never hold keys.</li>
+              <li>Versioned everything: ciphertexts and signatures carry <code>v&lt;n&gt;:</code>; rotation appends a version, old versions keep decrypting/verifying, deletion is final. Encrypt/sign need write, decrypt/verify need read; all audited (<code>transit.*</code>).</li>
+              <li>Types: <code>aes</code> (AES-256-GCM) and <code>ed25519</code> (sign/verify). Key blobs ride the same PQ envelope and the same <code>cofferd rekey</code> rotation.</li>
+            </ul>
+            <h3>Leases</h3>
+            <ul class="list-tight">
+              <li>Static: <code>set --ttl 720h</code> leases the secret — reads past expiry answer <code>410</code> (value retained), <code>leases renew</code> extends from now, <code>leases revoke</code> expires it in place. Leases cap at <code>COFFER_LEASE_MAX_TTL</code> (default 1y).</li>
+              <li>Dynamic: <code>database creds</code> creates an ephemeral Postgres role (<code>VALID UNTIL</code> = expiry) stored as a leased secret. Revoke/expiry terminates its sessions, drops the role, and deletes the secret. A 30s sweeper enforces; <code>VALID UNTIL</code> backstops downtime.</li>
+              <li>The admin connection (<code>COFFER_DYNAMIC_PG_ADMIN_URL</code>) is a master-key-grade credential — the feature is off unless configured. MySQL/Mongo/cloud-STS issuers are designed as additions behind the same lease registry, not yet built.</li>
+            </ul>
+          </section>
+
+          <section id="pq" class="card section">
+            <h2>Post-quantum posture</h2>
+            <ul class="list-tight">
+              <li><strong>Envelope wraps (default):</strong> hybrid ML-KEM-1024 (FIPS 203) + AES-256-GCM under <code>HKDF(sharedSecret ‖ masterKey)</code>. Harvest-now-decrypt-later needs both a PQ break of ML-KEM-1024 <em>and</em> the master key. Advertised at <code>GET /healthz</code> as <code>pq_wrap: ml-kem-1024-hybrid-v1</code>.</li>
+              <li><strong>Payloads &amp; transit encryption:</strong> AES-256-GCM — 128-bit security against Grover, the level NIST targets for long-term secrecy.</li>
+              <li><strong>Signatures:</strong> transit Ed25519 is classical (Shor-vulnerable) — transitional until ML-DSA is available in the Go standard library. Treat long-lived Ed25519 signatures accordingly.</li>
+              <li><strong>Legacy wraps</strong> (60-byte AES-only) still open and upgrade to PQ on <code>cofferd rekey</code> — including rows already under the active key.</li>
+              <li>This is an honest cryptographic posture statement, not a formal certification claim; no body certifies this software.</li>
+            </ul>
           </section>
 
           <section id="typed" class="card section">
@@ -201,11 +231,12 @@ cofferd rekey
           </section>
         </div>
       </div>
-    </div>
+    
       <nav class="page-nav" aria-label="Documentation flow">
         <a class="prev" href="api.html"><span class="label">← Previous</span>API Documentation</a>
         <a class="next" href="architecture.html"><span class="label">Next →</span>Architecture & ADRs</a>
       </nav>
+</div>
   </main>
 
   <footer class="footer"><div class="container small">Coffer advanced docs • <a href="https://github.com/rahulkj/coffer" target="_blank" rel="noopener">GitHub</a> • <a href="architecture.html">Architecture &amp; ADRs</a></div></footer>

@@ -8,8 +8,16 @@ is the point.
 ## Envelope encryption
 
 ```
-master key  ──wraps──►  per-secret DEK  ──encrypts──►  payload
+master key  ──PQ-hybrid wraps──►  per-secret DEK  ──AES-256-GCM──►  payload
 ```
+
+Wraps are ML-KEM-1024 hybrid by default (ADR 0014): KEM ciphertext +
+AES-GCM under HKDF(sharedSecret‖masterKey); the ML-KEM keypair is
+derived from the master key via HKDF (no new stored secret). 1629-byte
+wraps; legacy 60-byte wraps still Open (length discrimination) and
+Rewrap upgrades them — including under the active key, so
+`cofferd rekey` calls Rewrap for every row and compares bytes instead
+of skipping active-key rows. Transit key blobs ride the same envelope.
 
 Every ciphertext row carries its own `wrapped_dek` and `key_id`; rotating
 a master key never touches payload bytes. (I.e. `Ring.Rewrap` touches ~60
@@ -187,8 +195,26 @@ because `no grant → denied`, and there is no implicit read anywhere.
   legacy; namespaces crystallise on first write/from grants (backfill on
   boot derives memberships only for rows it creates, so a removed member
   stays removed across restarts). `COFFER_NAMESPACES=false` is rollback.
-- Rekey is wired: `cofferd rekey [--dry-run]` offline, live rows **and**
-  `secret_versions` (`RekeyVersion`), resumable via the key_id pin.
+- Rekey is wired: `cofferd rekey [--dry-run]` offline, live rows,
+  `secret_versions` (`RekeyVersion`), and `transit_keys` blobs;
+  resumable via the key_id pin, and it upgrades legacy wraps to PQ
+  format even under the active key (compare returned bytes).
+
+## Transit, leases, dynamic credentials (ADR 0015)
+
+- Transit keys live in `transit_keys` (sealed blob, versioned) — no
+  secrets-API route reads them. Verbs in body paths; encrypt/sign =
+  write, decrypt/verify = read; audit `transit.*`. AES-256-GCM +
+  Ed25519 (classical signatures until ML-DSA in stdlib).
+- One `leases` registry: static (secret `expires_at`+`lease_id`,
+  read → 410 after expiry, sweep marks revoked only) and
+  dynamic-postgres (ephemeral role `VALID UNTIL`, revoke drops role +
+  deletes secret). Sweeper runs from cmd/cofferd every 30s;
+  `COFFER_DYNAMIC_PG_ADMIN_URL` gates the feature; `COFFER_LEASE_MAX_TTL`
+  caps TTLs (default 8760h).
+- Audit webhook (`COFFER_AUDIT_WEBHOOK_URL`): async buffered POSTs from
+  both audit helpers after the DB append succeeds; drop-on-full, never
+  blocks a request. DB log is the system of record.
 - Keyring's current namespace is local config (`namespace` field) +
   `COFFER_NAMESPACE` + `--namespace` **before** the sub-command only
   (after it, the flag belongs to the command — `tokens create`). One

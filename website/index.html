@@ -24,6 +24,7 @@
             <li><a href="pages/keyring.html#typed">Typed Credentials</a></li>
             <li><a href="pages/keyring.html#admin">Admin &amp; Audit</a></li>
             <li><a href="pages/keyring.html#config">Config, Env &amp; Exit Codes</a></li>
+            <li><a href="pages/keyring.html#transit">Transit, Leases &amp; Dynamic Creds</a></li>
           </ul></details></li>
           <li><a data-page="cofferd.html" href="pages/cofferd.html">Cofferd</a></li>
           <li><a data-page="api.html" href="pages/api.html">API Docs</a></li>
@@ -50,6 +51,8 @@
           <div class="badges">
             <span class="badge">Envelope encryption (AES-256-GCM)</span>
             <span class="badge">Namespaces &amp; scoped API tokens</span>
+            <span class="badge">Post-quantum wrapping by default</span>
+            <span class="badge">Transit · leases · dynamic DB creds</span>
             <span class="badge">Path-based grants &amp; audit</span>
             <span class="badge">Postgres or SQLite</span>
             <span class="badge">HTTP API + CLI</span>
@@ -84,11 +87,12 @@ printf 'a-long-secret-value' | ./bin/keyring set api/db/password
             <li>Authenticates users, enforces prefix grants, and registers namespaces as first-segment tenants with membership</li>
             <li>Mints named, namespace-scoped API tokens for automation — hours, days, years, or never expiring</li>
             <li>Supports typed credentials, version history (with restore), generate/rotate flows, <code>exec</code> env injection, and audit logging</li>
+            <li>Adds a transit engine (encrypt/sign as a service), leases with expiry, and dynamic Postgres credentials — plus ML-KEM-1024 post-quantum wrapping by default</li>
           </ul>
         </div>
         <div class="card">
           <h3>Deliberate scope</h3>
-          <p>Vault-like in shape, smaller in scope: no leases, no transit engine, no dynamic database credentials.</p>
+          <p>Vault-like in shape, smaller in scope: leases, transit, and dynamic credentials included — no cloud STS issuers, no PKI service, no platform sprawl.</p>
           <ul class="list-tight">
             <li><strong>No bulk secret endpoint:</strong> export/import are N ordinary authorized, audited requests</li>
             <li><strong>Strict path rules:</strong> reject, don’t normalize ambiguous paths</li>

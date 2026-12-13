@@ -23,6 +23,7 @@
             <li><a href="keyring.html#typed">Typed Credentials</a></li>
             <li><a href="keyring.html#admin">Admin &amp; Audit</a></li>
             <li><a href="keyring.html#config">Config, Env &amp; Exit Codes</a></li>
+            <li><a href="keyring.html#transit">Transit, Leases &amp; Dynamic Creds</a></li>
           </ul></details></li>
           <li><a data-page="cofferd.html" href="cofferd.html">Cofferd</a></li>
           <li><a data-page="api.html" href="api.html">API Docs</a></li>
@@ -118,9 +119,16 @@
             </tr>
             <tr>
               <td>Dynamic secrets / leases / transit engine</td>
-              <td><span class="pill no">Out of scope</span></td>
+              <td><span class="pill ok">Yes</span> (ephemeral Postgres roles under leases; static-secret TTL leases; versioned AES transit + Ed25519 sign/verify)</td>
               <td><span class="pill ok">Yes</span></td>
               <td><span class="pill mid">Varies</span> (service-specific)</td>
+              <td><span class="pill no">No</span></td>
+            </tr>
+            <tr>
+              <td>Post-quantum encryption by default</td>
+              <td><span class="pill ok">Yes</span> (ML-KEM-1024 hybrid DEK wrapping, FIPS 203; AES-256 payloads)</td>
+              <td><span class="pill mid">Varies / in progress</span></td>
+              <td><span class="pill mid">Varies</span></td>
               <td><span class="pill no">No</span></td>
             </tr>
             <tr>
@@ -175,17 +183,18 @@
       <section class="card section">
         <h2>When to consider alternatives</h2>
         <ul class="list-tight">
-          <li>You require <strong>dynamic credentials, leases, transit encryption APIs, or many auth backends</strong> out of the box.</li>
+          <li>You require <strong>dynamic credentials beyond Postgres</strong> (cloud STS, MySQL/Mongo issuers), <strong>server-side PKI issuance</strong>, or <strong>many auth backends</strong> (OIDC/Kubernetes/AppRole) out of the box.</li>
           <li>You need a <strong>fully managed cloud-native</strong> service with provider-integrated IAM/workflows and minimal self-operation.</li>
           <li>Your organization already standardized on a broader platform and depends on its ecosystem/features.</li>
         </ul>
         <div class="callout">Coffer’s design intentionally optimizes for a narrower, secure, and explainable core rather than feature breadth.</div>
       </section>
-    </div>
+    
       <nav class="page-nav" aria-label="Documentation flow">
         <a class="prev" href="workflows.html"><span class="label">← Previous</span>Workflows</a>
         <a class="next" href="releases.html"><span class="label">Next →</span>Release Notes</a>
       </nav>
+</div>
   </main>
 
   <footer class="footer"><div class="container small">Coffer comparison matrix • <a href="https://github.com/rahulkj/coffer" target="_blank" rel="noopener">GitHub</a></div></footer>

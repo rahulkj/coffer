@@ -41,5 +41,6 @@ internal/cli/cmd_passgen_test.go
 internal/server/generate_test.go
 internal/server/hardening_test.go
 internal/server/namespaces_tokens_test.go
+internal/server/transit_leases_test.go
 internal/server/server.go
 internal/server/server_test.go

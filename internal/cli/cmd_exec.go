@@ -159,7 +159,7 @@ func cmdRestore(fs *flag.FlagSet, args []string) error {
 	if _, err := confirmReplace(client, path, *force, "restore an earlier version"); err != nil {
 		return err
 	}
-	saved, readable, err := putValue(client, path, found.Type, found.Value, found.Note)
+	saved, readable, err := putValue(client, path, found.Type, found.Value, found.Note, nil)
 	if err != nil {
 		return explainSecretError(err, path, cfg.Server)
 	}
@@ -210,6 +210,7 @@ func cmdCompletion(fs *flag.FlagSet, args []string) error {
 	names := []string{
 		"login", "logout", "whoami", "status", "metrics", "tokens", "completion",
 		"set", "get", "rm", "ls", "find", "namespace", "namespaces", "exec", "restore",
+		"transit", "database", "leases",
 		"passgen", "rotate", "export", "import",
 		"users", "audit", "keygen", "certgen",
 	}

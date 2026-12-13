@@ -1,7 +1,10 @@
 # ADR 0004: Envelope encryption with path-bound AAD and key rotation
 
-- **Status:** Accepted
+- **Status:** Accepted (amended by ADR 0014)
 - **Date:** 2026-11-15
+- **Amendment (2026-12-12):** the outer wrap is now PQ-hybrid
+  (ML-KEM-1024 + AES-GCM) by default — see ADR 0014. The envelope shape,
+  path-bound AAD, and rewrap-based rotation below are unchanged.
 
 ## Context
 

@@ -70,6 +70,15 @@ type Config struct {
 	DisableNeverTokens bool
 	// TokenMaxTTL caps a finite API token lifetime. Zero is no cap.
 	TokenMaxTTL time.Duration
+	// DynamicPGURL is an admin connection string for issuing ephemeral
+	// Postgres roles (dynamic credentials). Empty disables the feature.
+	DynamicPGURL string
+	// LeaseMaxTTL caps any lease (static TTL secrets and dynamic creds).
+	// Zero uses the 1-year default in leaseMaxTTL.
+	LeaseMaxTTL time.Duration
+	// AuditWebhookURL, when set, receives every audit entry as JSON via
+	// best-effort async POST (SIEM streaming). Empty disables it.
+	AuditWebhookURL string
 }
 
 // Server is the HTTP API.
@@ -84,6 +93,7 @@ type Server struct {
 	trustedProxies TrustedProxies
 	loginLimiter   *loginLimiter
 	tokenToucher   *tokenToucher // sdg:ignore — struct field, not a credential value
+	auditWebhookCh chan store.AuditEntry
 }
 
 // New assembles the router. It registers every route here rather than in
@@ -111,6 +121,10 @@ func New(cfg Config, st *store.Store, ring *crypto.Ring, log *slog.Logger) *Serv
 	}
 	if n, err := st.CountNeverExpiringTokens(context.Background()); err == nil {
 		s.metrics.SetNeverExpiringTokens(n)
+	}
+	if cfg.AuditWebhookURL != "" {
+		s.auditWebhookCh = make(chan store.AuditEntry, 1024)
+		go s.auditWebhookWorker(cfg.AuditWebhookURL, s.auditWebhookCh)
 	}
 
 	// Unauthenticated: health and login. Everything else goes through s.auth.
@@ -172,6 +186,25 @@ func New(cfg Config, st *store.Store, ring *crypto.Ring, log *slog.Logger) *Serv
 	s.mux.Handle("GET /api/v1/users/{name}", s.auth(s.handleGetUser))
 	s.mux.Handle("PATCH /api/v1/users/{name}", s.auth(s.handlePatchUser))
 	s.mux.Handle("DELETE /api/v1/users/{name}", s.auth(s.handleDeleteUser))
+
+	// Transit engine: encrypt/sign as a service; paths in bodies for the
+	// verb endpoints (same shadowing reason as /secrets/generate).
+	s.mux.Handle("POST /api/v1/transit/keys", s.auth(s.handleCreateTransitKey))
+	s.mux.Handle("GET /api/v1/transit/keys", s.auth(s.handleListTransitKeys))
+	s.mux.Handle("GET /api/v1/transit/keys/{path...}", s.auth(s.handleGetTransitKey))
+	s.mux.Handle("DELETE /api/v1/transit/keys/{path...}", s.auth(s.handleDeleteTransitKey))
+	s.mux.Handle("POST /api/v1/transit/encrypt", s.auth(s.handleTransitEncrypt))
+	s.mux.Handle("POST /api/v1/transit/decrypt", s.auth(s.handleTransitDecrypt))
+	s.mux.Handle("POST /api/v1/transit/sign", s.auth(s.handleTransitSign))
+	s.mux.Handle("POST /api/v1/transit/verify", s.auth(s.handleTransitVerify))
+	s.mux.Handle("POST /api/v1/transit/rotate", s.auth(s.handleTransitRotate))
+
+	// Leases + dynamic credentials.
+	s.mux.Handle("POST /api/v1/database/creds", s.auth(s.handleIssueDynamicCreds))
+	s.mux.Handle("GET /api/v1/leases", s.auth(s.handleListLeases))
+	s.mux.Handle("GET /api/v1/leases/{id}", s.auth(s.handleGetLease))
+	s.mux.Handle("POST /api/v1/leases/{id}/renew", s.auth(s.handleRenewLease))
+	s.mux.Handle("DELETE /api/v1/leases/{id}", s.auth(s.handleRevokeLease))
 
 	s.mux.Handle("GET /api/v1/audit", s.auth(s.handleAudit))
 	return s
@@ -462,6 +495,9 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		"ok":      true,
 		"uptime":  time.Since(s.started).Round(time.Second).String(),
 		"key_ids": s.ring.KeyIDs(),
+		// Advertising the wrap format lets clients/operators see PQ
+		// posture without a login: every new wrap is ML-KEM-1024 hybrid.
+		"pq_wrap": crypto.PQWrapFormat,
 	})
 }
 

@@ -572,7 +572,7 @@ func rotatePassword(client *Client, cfg Config, path string, fields map[string]s
 			return err
 		}
 	}
-	saved, readable, err := putValue(client, path, typ, stored, ov.note)
+	saved, readable, err := putValue(client, path, typ, stored, ov.note, nil)
 	if err != nil {
 		return explainSecretError(err, path, cfg.Server)
 	}
@@ -762,7 +762,7 @@ func rotateCertificate(client *Client, cfg Config, path string, fields map[strin
 	if err != nil {
 		return err
 	}
-	saved, readable, err := putValue(client, path, typ, bundle, "")
+	saved, readable, err := putValue(client, path, typ, bundle, "", nil)
 	if err != nil {
 		return explainSecretError(err, path, cfg.Server)
 	}
@@ -805,7 +805,7 @@ func storeValueAt(path, typ, value, note string, force bool) (secretDoc, bool, e
 	if _, err := confirmReplace(client, path, force, "overwrite an existing secret"); err != nil {
 		return secretDoc{}, false, err
 	}
-	return putValue(client, path, typ, value, note)
+	return putValue(client, path, typ, value, note, nil)
 }
 
 // putValue is storeValueAt for a caller that already holds a client and has
@@ -815,13 +815,16 @@ func storeValueAt(path, typ, value, note string, force bool) (secretDoc, bool, e
 // Splitting them is what stops rotation from asking twice: a command whose
 // entire purpose is replacing a value that is already there must not stop to
 // ask whether it may.
-func putValue(client *Client, path, typ, value, note string) (secretDoc, bool, error) {
-	body := map[string]string{"value": value}
+func putValue(client *Client, path, typ, value, note string, ttlSeconds *int64) (secretDoc, bool, error) {
+	body := map[string]any{"value": value}
 	if typ != "" {
 		body["type"] = typ
 	}
 	if note != "" {
 		body["note"] = note
+	}
+	if ttlSeconds != nil {
+		body["ttl_seconds"] = *ttlSeconds
 	}
 	raw, err := client.Put("/api/v1/secrets/"+escapePath(path), body)
 	if err != nil {

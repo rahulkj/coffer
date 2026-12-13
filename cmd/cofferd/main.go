@@ -6,6 +6,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -49,6 +50,9 @@ Environment:
   COFFER_TOKEN_TTL        how long a bearer token lives    (default 12h)
   COFFER_ALLOW_NEVER_TOKENS  set to "false" to refuse never-expiring API tokens (default true)
   COFFER_TOKEN_MAX_TTL    longest finite API-token lifetime, e.g. 8760h/365d (default: no cap)
+  COFFER_DYNAMIC_PG_ADMIN_URL  admin Postgres URL for dynamic credentials (default: disabled)
+  COFFER_LEASE_MAX_TTL    longest lease lifetime (static TTL + dynamic creds; default 8760h)
+  COFFER_AUDIT_WEBHOOK_URL  POST every audit entry here as JSON (default: disabled)
   COFFER_NAMESPACES       set to "false" to turn off namespace membership enforcement (default true)
   COFFER_ADMIN_USERNAME   bootstrap admin username         (default admin)
   COFFER_ADMIN_PASSWORD   bootstrap admin password; generated if unset
@@ -173,6 +177,14 @@ func run() error {
 		}
 		tokenMaxTTL = d
 	}
+	var leaseMaxTTL time.Duration
+	if raw := strings.TrimSpace(os.Getenv("COFFER_LEASE_MAX_TTL")); raw != "" {
+		d, err := ttl.Parse(raw)
+		if err != nil || d == ttl.Never {
+			return fmt.Errorf("COFFER_LEASE_MAX_TTL must be a positive duration like 720h or 30d, got %q", raw)
+		}
+		leaseMaxTTL = d
+	}
 
 	cfg := server.Config{
 		Addr:              env("COFFER_LISTEN", ":8080"),
@@ -191,6 +203,9 @@ func run() error {
 		DisableNamespaces:        strings.EqualFold(env("COFFER_NAMESPACES", "true"), "false"),
 		DisableNeverTokens:       !allowNever,
 		TokenMaxTTL:              tokenMaxTTL,
+		DynamicPGURL:             strings.TrimSpace(os.Getenv("COFFER_DYNAMIC_PG_ADMIN_URL")),
+		LeaseMaxTTL:              leaseMaxTTL,
+		AuditWebhookURL:          strings.TrimSpace(os.Getenv("COFFER_AUDIT_WEBHOOK_URL")),
 	}
 
 	if created, err := server.Bootstrap(ctx, st, cfg, log); err != nil {
@@ -231,6 +246,31 @@ func run() error {
 				return
 			case <-ticker.C:
 				purge()
+			}
+		}
+	}()
+
+	// Lease sweeper: expired dynamic credentials are revoked in the
+	// database (role dropped, secret deleted) and expired static leases
+	// are marked revoked. Runs at boot and every 30s — a dynamic role's
+	// VALID UNTIL is the backstop if this process is down at expiry.
+	go func() {
+		sweep := func() {
+			if n, err := srv.SweepExpiredLeases(ctx); err != nil {
+				log.Error("lease sweep failed", "err", err)
+			} else if n > 0 {
+				log.Info("revoked expired leases", "count", n)
+			}
+		}
+		sweep()
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				sweep()
 			}
 		}
 	}()
@@ -330,7 +370,15 @@ func runRekey(dryRun bool) int {
 	}
 	movedLive, alreadyLive, skipped := 0, 0, 0
 	for _, sec := range live {
-		if sec.KeyID == active {
+		// Rewrap every row, including ones already under the active key:
+		// a legacy-format wrap under the active key still needs upgrading
+		// to PQ form, and Rewrap returns it unchanged only when current.
+		newID, newWrapped, err := ring.Rewrap(sec.KeyID, sec.Path, sec.WrappedDEK)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "cofferd rekey: %s (key %s): %v\n", sec.Path, sec.KeyID, err)
+			return 1
+		}
+		if bytes.Equal(newWrapped, sec.WrappedDEK) {
 			alreadyLive++
 			continue
 		}
@@ -338,12 +386,7 @@ func runRekey(dryRun bool) int {
 			movedLive++
 			continue
 		}
-		_, newWrapped, err := ring.Rewrap(sec.KeyID, sec.Path, sec.WrappedDEK)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "cofferd rekey: %s (key %s): %v\n", sec.Path, sec.KeyID, err)
-			return 1
-		}
-		if err := st.Rekey(ctx, sec.Path, sec.KeyID, active, newWrapped); err != nil {
+		if err := st.Rekey(ctx, sec.Path, sec.KeyID, newID, newWrapped); err != nil {
 			if err == store.ErrNotFound {
 				skipped++
 				continue
@@ -361,19 +404,19 @@ func runRekey(dryRun bool) int {
 	}
 	movedVersions := 0
 	for _, sec := range versions {
-		if sec.KeyID == active {
+		newID, newWrapped, err := ring.Rewrap(sec.KeyID, sec.Path, sec.WrappedDEK)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "cofferd rekey: %s version %d (key %s): %v\n", sec.Path, sec.Version, sec.KeyID, err)
+			return 1
+		}
+		if bytes.Equal(newWrapped, sec.WrappedDEK) {
 			continue
 		}
 		if dryRun {
 			movedVersions++
 			continue
 		}
-		_, newWrapped, err := ring.Rewrap(sec.KeyID, sec.Path, sec.WrappedDEK)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "cofferd rekey: %s version %d (key %s): %v\n", sec.Path, sec.Version, sec.KeyID, err)
-			return 1
-		}
-		if err := st.RekeyVersion(ctx, sec.Path, sec.Version, sec.KeyID, active, newWrapped); err != nil {
+		if err := st.RekeyVersion(ctx, sec.Path, sec.Version, sec.KeyID, newID, newWrapped); err != nil {
 			if err == store.ErrNotFound {
 				skipped++
 				continue
@@ -384,11 +427,41 @@ func runRekey(dryRun bool) int {
 		movedVersions++
 	}
 
+	// Transit keys too: their sealed blobs ride the same envelope, and a
+	// rotation that left them on the retired key would strand them.
+	tkeys, err := st.ListTransitKeys(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "cofferd rekey: "+err.Error())
+		return 1
+	}
+	movedTransit := 0
+	for i := range tkeys {
+		k := &tkeys[i]
+		newID, newWrapped, err := ring.Rewrap(k.KeyID, k.Path, k.WrappedDEK)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "cofferd rekey: transit %s (key %s): %v\n", k.Path, k.KeyID, err)
+			return 1
+		}
+		if bytes.Equal(newWrapped, k.WrappedDEK) {
+			continue
+		}
+		if dryRun {
+			movedTransit++
+			continue
+		}
+		k.KeyID, k.WrappedDEK = newID, newWrapped
+		if err := st.PutTransitKey(ctx, k); err != nil {
+			fmt.Fprintln(os.Stderr, "cofferd rekey: "+err.Error())
+			return 1
+		}
+		movedTransit++
+	}
+
 	verb := "rewrapped"
 	if dryRun {
 		verb = "would rewrap"
 	}
-	fmt.Printf("active key %s: %s %d live secret(s) and %d version row(s); %d already on the active key", active, verb, movedLive, movedVersions, alreadyLive)
+	fmt.Printf("active key %s: %s %d live secret(s), %d version row(s), %d transit key(s); %d already current", active, verb, movedLive, movedVersions, movedTransit, alreadyLive)
 	if skipped > 0 {
 		fmt.Printf("; %d skipped (changed under the rekey — re-run to catch them)", skipped)
 	}

@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/rahulkj/coffer/internal/credtype"
 	"github.com/rahulkj/coffer/internal/paths"
@@ -22,6 +23,8 @@ type secretMeta struct {
 	Type      string `json:"type"`
 	Version   int    `json:"version"`
 	Note      string `json:"note,omitempty"`
+	ExpiresAt string `json:"expires_at,omitempty"`
+	LeaseID   string `json:"lease_id,omitempty"`
 	CreatedAt string `json:"created_at"`
 	UpdatedAt string `json:"updated_at"`
 	UpdatedBy string `json:"updated_by"`
@@ -34,6 +37,8 @@ type secretDoc struct {
 	Version   int    `json:"version"`
 	Note      string `json:"note,omitempty"`
 	KeyID     string `json:"key_id"`
+	ExpiresAt string `json:"expires_at,omitempty"`
+	LeaseID   string `json:"lease_id,omitempty"`
 	CreatedAt string `json:"created_at"`
 	UpdatedAt string `json:"updated_at"`
 	UpdatedBy string `json:"updated_by"`
@@ -72,6 +77,7 @@ func cmdSet(fs *flag.FlagSet, args []string) error {
 		alphabet = fs.String("alphabet", "", "character set for --generate: readable (default), alnum, hex, base64")
 		symbols  = fs.Bool("symbols", false, "add punctuation to the generated character set")
 		typ      = fs.String("type", "", "credential type: value, password, user, json, certificate, ssh, rsa, database, registry, s3, aws, gcp, azure, smtp, ldap, redis, kafka, oauth, webhook, credential")
+		ttlFlag  = fs.String("ttl", "", "lease this secret for a duration (720h, 30d, 1y…): reads expire with 410; renew/revoke via `keyring leases`")
 	)
 	fs.StringVar(value, "v", "", "same as --value")
 	fs.StringVar(file, "i", "", "same as --file (input file)")
@@ -106,6 +112,15 @@ func cmdSet(fs *flag.FlagSet, args []string) error {
 	if err != nil {
 		return err
 	}
+	var ttlSeconds *int64
+	if *ttlFlag != "" {
+		d, err := parseFiniteTTL(*ttlFlag, "--ttl")
+		if err != nil {
+			return err
+		}
+		secs := int64(d / time.Second)
+		ttlSeconds = &secs
+	}
 
 	// Typed set is a different command shape: several fields are the point,
 	// so the "exactly one source" rule below does not apply. Branch before
@@ -115,6 +130,7 @@ func cmdSet(fs *flag.FlagSet, args []string) error {
 			value: *value, file: *file, username: *username, password: *password,
 			note: *note, force: *yes, generate: *generate,
 			length: *length, alphabet: *alphabet, symbols: *symbols,
+			ttlSeconds: ttlSeconds,
 		})
 	}
 	for _, name := range tf.given() {
@@ -226,9 +242,12 @@ func cmdSet(fs *flag.FlagSet, args []string) error {
 		}
 	}
 
-	body := map[string]string{"value": secret}
+	body := map[string]any{"value": secret}
 	if *note != "" {
 		body["note"] = *note
+	}
+	if ttlSeconds != nil {
+		body["ttl_seconds"] = *ttlSeconds
 	}
 	raw, err := client.Put("/api/v1/secrets/"+escapePath(path), body)
 	if err != nil {
@@ -260,6 +279,9 @@ func cmdSet(fs *flag.FlagSet, args []string) error {
 		out.Say("%s saved %s %s", green("✓"), bold(path), dim(fmt.Sprintf("version %d", saved.Version)))
 	} else {
 		out.Say("%s saved %s %s", green("✓"), bold(path), dim(fmt.Sprintf("version %d", saved.Version)))
+	}
+	if ttlSeconds != nil && saved.LeaseID != "" {
+		out.Say("  %s", dim("leased until "+utcStamp(saved.ExpiresAt)+" (lease "+saved.LeaseID+") — renew with `keyring leases renew "+saved.LeaseID+"`"))
 	}
 	if out.JSON {
 		out.Emit(raw, nil)
@@ -372,16 +394,17 @@ func readTypedFile(spec string) (string, error) {
 }
 
 type typedSetOptions struct {
-	value    string
-	file     string
-	username string
-	password string
-	note     string
-	force    bool
-	generate bool
-	length   int
-	alphabet string
-	symbols  bool
+	value      string
+	file       string
+	username   string
+	password   string
+	note       string
+	force      bool
+	generate   bool
+	length     int
+	alphabet   string
+	symbols    bool
+	ttlSeconds *int64
 }
 
 // setTyped stores a credential whose shape is named by --type.
@@ -539,7 +562,7 @@ func setTyped(path, typeName string, tf *typeFields, specs []string, o typedSetO
 		return err
 	}
 
-	saved, readable, err := putValue(client, path, string(t), secret, o.note)
+	saved, readable, err := putValue(client, path, string(t), secret, o.note, o.ttlSeconds)
 	if err != nil {
 		return explainSecretError(err, path, cfg.Server)
 	}
@@ -760,6 +783,9 @@ func cmdGet(fs *flag.FlagSet, args []string) error {
 	if !out.JSON && name == "" && (doc.KeyID != "" || doc.Version > 0) {
 		out.Say("%s version %d, %s, key %s, updated %s by %s",
 			dim("·"), doc.Version, dash(doc.Type), doc.KeyID, utcStamp(doc.UpdatedAt), doc.UpdatedBy)
+		if doc.ExpiresAt != "" {
+			out.Say("  %s", dim("leased until "+utcStamp(doc.ExpiresAt)+" (lease "+doc.LeaseID+")"))
+		}
 	}
 	return nil
 }
@@ -1085,10 +1111,12 @@ func cmdLs(fs *flag.FlagSet, args []string) error {
 	if *long && len(payload.Secrets) > 0 {
 		fmt.Println()
 		for _, s := range payload.Secrets {
-			if s.Note == "" {
-				continue
+			if s.Note != "" {
+				fmt.Printf("  %s %s\n", bold(s.Path), dim(s.Note))
 			}
-			fmt.Printf("  %s %s\n", bold(s.Path), dim(s.Note))
+			if s.ExpiresAt != "" {
+				fmt.Printf("  %s %s\n", bold(s.Path), dim("expires "+utcStamp(s.ExpiresAt)+" (lease "+s.LeaseID+")"))
+			}
 		}
 	}
 	return nil
@@ -1357,6 +1385,8 @@ func explainSecretError(err error, path, server string) error {
 		return err
 	}
 	switch apiErr.Status {
+	case 410:
+		return fmt.Errorf("expired: %s (%w)", apiErr.Message, err)
 	case 404:
 		return fmt.Errorf("secret not found or not accessible: %q on %s (%w)", path, server, err)
 	case 403:

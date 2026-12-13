@@ -232,12 +232,16 @@ Create or update a secret. Body (max 64 KiB):
 {
   "value": "s3cr3t-value",
   "type": "password",     // optional; inferred from value when absent
-  "note": "primary"       // optional; PUT clears the note when omitted
+  "note": "primary",      // optional; PUT clears the note when omitted
+  "ttl_seconds": 2592000  // optional; leases the secret (see Leases)
 }
 ```
 
 - `value` is required (empty values are rejected for typed credentials; a bare
   `value` type with an empty string is also rejected).
+- `ttl_seconds` (positive, ≤ `COFFER_LEASE_MAX_TTL`) leases the secret: the
+  response carries `lease_id` + `expires_at`, reads after expiry answer
+  `410`, and a later PUT without `ttl_seconds` clears the lease.
 - An explicit `type` is validated against its schema before encryption; an
   incomplete credential (e.g. `database` with no `password`) is `400`.
 - An unknown field in the body is `400` (no silent ignore).
@@ -393,6 +397,72 @@ Namespace admin or global admin. Removing the last namespace admin is a
 Audit verbs: `namespace.create`, `namespace.update`, `namespace.delete`,
 `namespace.member.add`, `namespace.member.remove`.
 
+## Transit
+
+Encrypt/sign as a service: key material is sealed server-side in a
+dedicated table no secrets route can read. Keys are versioned;
+ciphertexts and signatures are `v<version>:<base64>`. Paths travel in
+request bodies for verb endpoints (the `/secrets/generate` rule).
+
+### `POST /api/v1/transit/keys`
+
+Body `{path, type}` (`aes` default, encrypt/decrypt; `ed25519`,
+sign/verify). Write-authorized on the path. `409` if a key exists there.
+`201` returns metadata only — material never leaves the server.
+
+### `GET /api/v1/transit/keys?prefix=/transit`
+
+Metadata of keys the caller may read. `GET …/keys/{path}` and
+`DELETE …/keys/{path}` (write; deletion is final for its ciphertexts).
+
+### `POST /api/v1/transit/encrypt` · `/decrypt` · `/sign` · `/verify` · `/rotate`
+
+Bodies `{path, plaintext|ciphertext|message|signature, key_version?}`.
+Encrypt/sign/latest-version write-authorized; decrypt/verify
+read-authorized. Decrypt needs the ciphertext's version (embedded);
+sign/verify default to the current version. Responses: `{ciphertext,
+key_version}`, `{plaintext, key_version}`, `{signature, key_version}`,
+`{valid, key_version}`. Rotate appends a version (old versions keep
+decrypting/verifying). Audit: `transit.create/encrypt/decrypt/sign/
+verify/rotate_key/delete`.
+
+## Leases & dynamic credentials
+
+### `POST /api/v1/database/creds`
+
+Issue an ephemeral Postgres role under a lease. Body `{path,
+ttl_seconds? (default 3600), database?}`. Requires
+`COFFER_DYNAMIC_PG_ADMIN_URL` on the server (else `400` naming it) and
+write on the path; `409` if a secret already lives there. Creates the
+role (`VALID UNTIL` = expiry, grants on the target database), stores a
+leased `user` bundle secret at `path`, and returns `{path, lease_id,
+username, password, database, expires_at, ttl_seconds}` once. Revoke or
+expiry drops the role and deletes the secret.
+
+### `GET /api/v1/leases?path=…` · `GET /api/v1/leases/{id}`
+
+Lease registry (issuer or admin visibility): `{id, path, kind
+(static|dynamic-postgres), ttl_seconds, created_at, expires_at,
+renewable, revoked, created_by, db_user?, db_name?, expired}`.
+
+### `POST /api/v1/leases/{id}/renew`
+
+Body `{ttl_seconds?}` (default: the lease's own TTL, from now).
+Extends the secret expiry and, for dynamic leases, the role's
+`VALID UNTIL`. Revoked/non-renewable → `409`.
+
+### `DELETE /api/v1/leases/{id}`
+
+Revoke: dynamic roles are dropped first, then the secret deleted;
+static secrets are expired in place (reads `410`). A 30-second sweeper
+does the same automatically at expiry.
+
+Audit verbs: `lease.issue`, `lease.renew`, `lease.revoke`.
+
+Static-secret reads past expiry (current or `?versions=`) answer
+`410 Gone` naming the lease; `PUT` with `ttl_seconds` is the issuance
+path for static leases (see Secrets).
+
 ## Users (admin only)
 
 All user-management routes require the `admin` role; non-admins get `403`.
@@ -489,7 +559,8 @@ Response `200 OK`:
 ```
 
 Actions include `auth.login`, `auth.logout`, `secret.read`, `secret.write`,
-`secret.delete`, `secret.generate`, `secret.rotate`, `user.create`,
+`secret.delete`, `secret.generate`, `secret.rotate`, `transit.*`,
+`lease.issue/renew/revoke`, `user.create`,
 `user.update`, `user.delete`, `token.create`, `token.revoke`,
 `namespace.create`, `namespace.update`, `namespace.delete`,
 `namespace.member.add`, `namespace.member.remove`. The log carries paths
@@ -504,8 +575,12 @@ Liveness; does not touch the database.
 Response `200 OK`:
 
 ```json
-{ "ok": true, "uptime": "12s", "key_ids": ["k1"] }
+{ "ok": true, "uptime": "12s", "key_ids": ["k1"], "pq_wrap": "ml-kem-1024-hybrid-v1" }
 ```
+
+`pq_wrap` names the envelope wrap every new DEK receives: hybrid
+ML-KEM-1024 (FIPS 203) + AES-256-GCM by default (legacy wraps remain
+readable and upgrade on rewrap). Payloads are AES-256-GCM.
 
 ### `GET /readyz`
 
@@ -629,6 +704,7 @@ A stolen database alone is useless without the master key.
 | 403 | forbidden (grant or role) |
 | 404 | secret/user not found |
 | 409 | conflict (duplicate user, existing value without overwrite, last admin) |
+| 410 | secret lease expired (renew via `keyring leases renew <id>` or re-set the value) |
 | 429 | too many login attempts (`Retry-After` says when to retry) |
 | 500 | internal error |
 | 503 | database unreachable (`/readyz`) |

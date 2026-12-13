@@ -1,8 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -259,28 +262,37 @@ type putSecretRequest struct {
 	Type string `json:"type,omitempty"`
 
 	Note string `json:"note,omitempty"`
+
+	// TTLSeconds, when set, leases this secret: reads after the deadline
+	// answer 410 and the lease (returned in the response) can be renewed
+	// or revoked. Absent on a PUT clears any previous lease.
+	TTLSeconds *int64 `json:"ttl_seconds,omitempty"`
 }
 
 type secretResponse struct {
-	Path      string    `json:"path"`
-	Type      string    `json:"type"`
-	Value     string    `json:"value"`
-	Version   int       `json:"version"`
-	Note      string    `json:"note,omitempty"`
-	KeyID     string    `json:"key_id"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
-	UpdatedBy string    `json:"updated_by"`
+	Path      string     `json:"path"`
+	Type      string     `json:"type"`
+	Value     string     `json:"value"`
+	Version   int        `json:"version"`
+	Note      string     `json:"note,omitempty"`
+	KeyID     string     `json:"key_id"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	LeaseID   string     `json:"lease_id,omitempty"`
+	CreatedAt time.Time  `json:"created_at"`
+	UpdatedAt time.Time  `json:"updated_at"`
+	UpdatedBy string     `json:"updated_by"`
 }
 
 type metaResponse struct {
-	Path      string    `json:"path"`
-	Type      string    `json:"type"`
-	Version   int       `json:"version"`
-	Note      string    `json:"note,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
-	UpdatedBy string    `json:"updated_by"`
+	Path      string     `json:"path"`
+	Type      string     `json:"type"`
+	Version   int        `json:"version"`
+	Note      string     `json:"note,omitempty"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	LeaseID   string     `json:"lease_id,omitempty"`
+	CreatedAt time.Time  `json:"created_at"`
+	UpdatedAt time.Time  `json:"updated_at"`
+	UpdatedBy string     `json:"updated_by"`
 }
 
 // handleGetSecret decrypts and returns one secret.
@@ -300,6 +312,16 @@ func (s *Server) handleGetSecret(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Lease expiry is checked before either branch: an expired secret's
+	// current value and its history are equally dead. Fetched here so the
+	// versions branch gets the same 410 a plain read does.
+	sec, err := s.store.GetSecret(r.Context(), path)
+	if err == nil && secretExpired(sec) {
+		s.auditRead(r.Context(), u, path, s.clientIP(r), "deny")
+		writeError(w, http.StatusGone, expiredMessage(sec))
+		return
+	}
+
 	// Version history is a query on the same route rather than a child
 	// route. `GET /api/v1/secrets/{path...}/versions` would be a more
 	// specific pattern, and would therefore steal a real secret whose path
@@ -310,7 +332,6 @@ func (s *Server) handleGetSecret(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sec, err := s.store.GetSecret(r.Context(), path)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "secret not found or not accessible: "+path)
@@ -339,6 +360,8 @@ func (s *Server) handleGetSecret(w http.ResponseWriter, r *http.Request) {
 		Version:   sec.Version,
 		Note:      sec.Note,
 		KeyID:     sec.KeyID,
+		ExpiresAt: sec.ExpiresAt,
+		LeaseID:   sec.LeaseID,
 		CreatedAt: sec.CreatedAt,
 		UpdatedAt: sec.UpdatedAt,
 		UpdatedBy: sec.UpdatedBy,
@@ -417,6 +440,8 @@ func (s *Server) handleGetSecretVersions(w http.ResponseWriter, r *http.Request,
 			Version:   sec.Version,
 			Note:      sec.Note,
 			KeyID:     sec.KeyID,
+			ExpiresAt: sec.ExpiresAt,
+			LeaseID:   sec.LeaseID,
 			CreatedAt: sec.CreatedAt,
 			UpdatedAt: sec.UpdatedAt,
 			UpdatedBy: sec.UpdatedBy,
@@ -476,6 +501,25 @@ func (s *Server) handlePutSecret(w http.ResponseWriter, r *http.Request) {
 		t = credtype.Infer(req.Value)
 	}
 
+	// Lease TTL: a PUT carrying ttl_seconds leases the new value; a PUT
+	// without one leases nothing (and retires any lease the old value
+	// held, so the registry never points at a value that no longer
+	// carries it).
+	var expiry *time.Time
+	leaseID := ""
+	if req.TTLSeconds != nil {
+		d, okTTL := s.validateTTL(w, req.TTLSeconds)
+		if !okTTL {
+			return
+		}
+		exp := time.Now().UTC().Add(d)
+		expiry = &exp
+		leaseID = newID()
+	}
+	if existing, err := s.store.GetSecret(r.Context(), path); err == nil && existing.LeaseID != "" && existing.LeaseID != leaseID {
+		_ = s.store.RevokeLease(r.Context(), existing.LeaseID)
+	}
+
 	// Encrypt before anything else. The plaintext is in `req` only until
 	// this line.
 	wrapped, nonce, ciphertext, err := s.ring.Seal(path, []byte(req.Value))
@@ -489,10 +533,12 @@ func (s *Server) handlePutSecret(w http.ResponseWriter, r *http.Request) {
 
 	sec := &store.Secret{
 		SecretMeta: store.SecretMeta{
-			Path:  path,
-			Type:  string(t),
-			KeyID: s.ring.ActiveID(),
-			Note:  req.Note,
+			Path:      path,
+			Type:      string(t),
+			KeyID:     s.ring.ActiveID(),
+			Note:      req.Note,
+			ExpiresAt: expiry,
+			LeaseID:   leaseID,
 		},
 		WrappedDEK: wrapped,
 		Nonce:      nonce,
@@ -503,6 +549,23 @@ func (s *Server) handlePutSecret(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	if leaseID != "" {
+		lease := &store.Lease{
+			ID: leaseID, Path: path, Kind: store.LeaseKindStatic,
+			TTLSec: *req.TTLSeconds, ExpiresAt: *expiry, Renewable: true,
+			CreatedBy: u.Username,
+		}
+		if err := s.store.CreateLease(r.Context(), lease); err != nil {
+			// The value landed without its lease row: clear the expiry
+			// link rather than leave a secret that expires with no way
+			// to renew it, and say so.
+			s.log.Error("create static lease failed", "err", err, "path", path)
+			_ = s.store.SetSecretExpiry(r.Context(), path, nil, "")
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		s.auditSecret(r.Context(), "lease.issue", u, path, s.clientIP(r), "allow")
+	}
 
 	s.auditWrite(r.Context(), u, path, s.clientIP(r), "allow")
 	writeJSON(w, http.StatusOK, metaResponse{
@@ -510,6 +573,8 @@ func (s *Server) handlePutSecret(w http.ResponseWriter, r *http.Request) {
 		Type:      sec.Type,
 		Version:   sec.Version,
 		Note:      sec.Note,
+		ExpiresAt: sec.ExpiresAt,
+		LeaseID:   sec.LeaseID,
 		CreatedAt: sec.CreatedAt,
 		UpdatedAt: sec.UpdatedAt,
 		UpdatedBy: sec.UpdatedBy,
@@ -637,6 +702,8 @@ func (s *Server) handleListSecrets(w http.ResponseWriter, r *http.Request) {
 			Type:      sec.Type,
 			Version:   sec.Version,
 			Note:      sec.Note,
+			ExpiresAt: sec.ExpiresAt,
+			LeaseID:   sec.LeaseID,
 			CreatedAt: sec.CreatedAt,
 			UpdatedAt: sec.UpdatedAt,
 			UpdatedBy: sec.UpdatedBy,
@@ -695,14 +762,17 @@ func (s *Server) check(ctx context.Context, action Action, path string) (store.U
 // ---------------------------------------------------------------------------
 
 func (s *Server) audit(ctx context.Context, action, actor, remote, outcome string) {
-	if err := s.store.AppendAudit(ctx, store.AuditEntry{
+	entry := store.AuditEntry{
 		At: time.Now(), Actor: actor, Action: action, RemoteAddr: remote, Outcome: outcome,
-	}); err != nil {
+	}
+	if err := s.store.AppendAudit(ctx, entry); err != nil {
 		// An audit write failing must not fail the request it describes —
 		// but it is logged loudly, because a gap in the log is a real loss.
 		s.metrics.AuditAppendFailed()
 		s.log.Error("audit append failed", "err", err, "action", action)
+		return
 	}
+	s.emitAuditWebhook(entry)
 }
 
 // auditSecret records an access to one path.
@@ -717,12 +787,67 @@ func (s *Server) auditSecret(ctx context.Context, action string, u store.User, p
 		name = u.Username
 	}
 	s.metrics.SecretOperation(strings.TrimPrefix(action, "secret."), outcome)
-	if err := s.store.AppendAudit(ctx, store.AuditEntry{
+	entry := store.AuditEntry{
 		At: time.Now(), Actor: name, Action: action, Path: path,
 		RemoteAddr: remote, Outcome: outcome,
-	}); err != nil {
+	}
+	if err := s.store.AppendAudit(ctx, entry); err != nil {
 		s.metrics.AuditAppendFailed()
 		s.log.Error("audit append failed", "err", err, "action", action, "path", path)
+		return
+	}
+	s.emitAuditWebhook(entry)
+}
+
+// emitAuditWebhook queues an entry for SIEM streaming. It never blocks the
+// request: a full queue drops (loudly) rather than slowing secret access,
+// because the database log is the system of record and the webhook is a
+// copy. Entries carry no values, so the payload is safe to send anywhere.
+func (s *Server) emitAuditWebhook(entry store.AuditEntry) {
+	if s.auditWebhookCh == nil {
+		return
+	}
+	select {
+	case s.auditWebhookCh <- entry:
+	default:
+		s.log.Warn("audit webhook queue full, entry dropped", "action", entry.Action, "path", entry.Path)
+	}
+}
+
+func (s *Server) auditWebhookWorker(url string, ch <-chan store.AuditEntry) {
+	client := &http.Client{Timeout: 5 * time.Second}
+	for entry := range ch {
+		body, err := json.Marshal(entry)
+		if err != nil {
+			continue
+		}
+		var lastErr error
+		for attempt := 0; attempt < 2; attempt++ {
+			req, rerr := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+			if rerr != nil {
+				lastErr = rerr
+				break
+			}
+			req.Header.Set("Content-Type", "application/json")
+			resp, derr := client.Do(req)
+			if derr == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+					lastErr = nil
+					break
+				}
+				lastErr = errors.New("audit webhook answered " + resp.Status)
+			} else {
+				lastErr = derr
+			}
+			if attempt == 0 {
+				time.Sleep(200 * time.Millisecond)
+			}
+		}
+		if lastErr != nil {
+			s.log.Error("audit webhook delivery failed", "err", lastErr, "action", entry.Action, "path", entry.Path)
+		}
 	}
 }
 

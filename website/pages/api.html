@@ -24,6 +24,7 @@
             <li><a href="keyring.html#typed">Typed Credentials</a></li>
             <li><a href="keyring.html#admin">Admin &amp; Audit</a></li>
             <li><a href="keyring.html#config">Config, Env &amp; Exit Codes</a></li>
+            <li><a href="keyring.html#transit">Transit, Leases &amp; Dynamic Creds</a></li>
           </ul></details></li>
           <li><a data-page="cofferd.html" href="cofferd.html">Cofferd</a></li>
           <li><a data-page="api.html" href="api.html">API Docs</a></li>
@@ -59,6 +60,7 @@
             <li><a href="#namespaces">Namespaces</a></li>
             <li><a href="#secrets">Secrets</a></li>
             <li><a href="#generate">Generate &amp; rotate</a></li>
+            <li><a href="#transit">Transit &amp; leases</a></li>
             <li><a href="#users">Users &amp; grants</a></li>
             <li><a href="#audit">Audit</a></li>
             <li><a href="#ops">Health &amp; metrics</a></li>
@@ -276,6 +278,22 @@
             </div>
           </section>
 
+          <section id="transit" class="card section">
+            <h2>Transit, leases &amp; dynamic credentials</h2>
+            <div class="endpoint">
+              <h3><span class="method post">POST</span><code>/api/v1/transit/keys</code> · <code>/encrypt</code> · <code>/decrypt</code> · <code>/sign</code> · <code>/verify</code> · <code>/rotate</code></h3>
+              <p>Versioned keys whose material never leaves the server (dedicated sealed table — no secrets route reads it). Bodies carry the path (same anti-shadowing rule as generate). Ciphertexts/signatures: <code>v&lt;n&gt;:&lt;base64&gt;</code>; rotation appends a version, old versions keep working. Encrypt/sign need write, decrypt/verify need read; all audited (<code>transit.*</code>). <code>GET/DELETE /api/v1/transit/keys/{path}</code> show/remove metadata.</p>
+<pre><code>{ "path": "/transit/prod/deploy-key", "plaintext": "payload" }
+// 200 OK
+{ "ciphertext": "v1:…", "key_version": 1 }</code></pre>
+            </div>
+            <div class="endpoint">
+              <h3><span class="method post">POST</span><code>/api/v1/database/creds</code> · <code>/api/v1/leases…</code></h3>
+              <p>Issue an ephemeral Postgres role under a lease (requires <code>COFFER_DYNAMIC_PG_ADMIN_URL</code>); the credential is stored as a leased secret at <code>path</code> and returned once. <code>GET /leases</code> lists (issuer/admin), <code>POST /leases/{id}/renew</code> extends, <code>DELETE /leases/{id}</code> revokes (role dropped + secret deleted). Static secrets lease via <code>PUT … {ttl_seconds}</code> and answer <code>410</code> after expiry. Audit: <code>lease.issue/renew/revoke</code>.</p>
+            </div>
+            <div class="callout">Encryption posture: envelope wraps are ML-KEM-1024 hybrid by default (<code>pq_wrap</code> on <code>/healthz</code>), payloads AES-256-GCM. Ed25519 transit signatures are classical until ML-DSA is in the Go stdlib.</div>
+          </section>
+
           <section id="users" class="card section">
             <h2>Users &amp; grants (admin)</h2>
             <p>Administrative endpoints manage users and prefix grants. Grants are expressed as <code>&lt;prefix&gt;:&lt;modes&gt;</code> where modes include <code>read</code>, <code>write</code>, or both. Authorization is resolved by the most specific matching prefix.</p>
@@ -382,11 +400,12 @@ curl -sS -X POST "$COFFER_SERVER/api/v1/namespaces" \
           </section>
         </div>
       </div>
-    </div>
+    
       <nav class="page-nav" aria-label="Documentation flow">
         <a class="prev" href="cofferd.html"><span class="label">← Previous</span>Cofferd Server</a>
         <a class="next" href="advanced.html"><span class="label">Next →</span>Advanced</a>
       </nav>
+</div>
   </main>
 
   <footer class="footer">

@@ -23,6 +23,7 @@
             <li><a href="keyring.html#typed">Typed Credentials</a></li>
             <li><a href="keyring.html#admin">Admin &amp; Audit</a></li>
             <li><a href="keyring.html#config">Config, Env &amp; Exit Codes</a></li>
+            <li><a href="keyring.html#transit">Transit, Leases &amp; Dynamic Creds</a></li>
           </ul></details></li>
           <li><a data-page="cofferd.html" href="cofferd.html">Cofferd</a></li>
           <li><a data-page="api.html" href="api.html">API Docs</a></li>
@@ -84,7 +85,7 @@ ci/, k8s/, Formula/ delivery and packaging assets</code></pre>
           <div>
             <h3>Envelope encryption</h3>
             <ul class="list-tight">
-              <li>Master key wraps a per-secret DEK; DEK encrypts payload (AES-256-GCM).</li>
+              <li>Master key PQ-hybrid-wraps (ML-KEM-1024 + AES-GCM) a per-secret DEK; DEK encrypts payload (AES-256-GCM). Post-quantum by default since ADR 0014.</li>
               <li>Path is bound as AAD so ciphertext cannot be validly moved to another path.</li>
               <li>Key rotation supports active + old keys; rewrap updates wrappers without re-encrypting payloads.</li>
               <li>Store persists ciphertext/metadata only; plaintext exists only in controlled request/crypto boundaries.</li>
@@ -136,6 +137,8 @@ ci/, k8s/, Formula/ delivery and packaging assets</code></pre>
             <tr><td><a href="https://github.com/rahulkj/coffer/blob/main/docs/adr/0011-deployment-packaging-and-release-strategy.md" target="_blank" rel="noopener">0011</a></td><td>Deployment, packaging, and release strategy</td><td>Multi-arch images, validated K8s renders, CI gates, reproducible release artifacts, and distribution constraints.</td></tr>
             <tr><td><a href="https://github.com/rahulkj/coffer/blob/main/docs/adr/0012-namespaces-as-first-segment-tenants.md" target="_blank" rel="noopener">0012</a></td><td>Namespaces as first-segment tenants (amends 0006)</td><td>Registered namespaces with membership ceilings over grants, CLI current-namespace resolution, and zero AAD migration; <code>COFFER_NAMESPACES=false</code> rollback.</td></tr>
             <tr><td><a href="https://github.com/rahulkj/coffer/blob/main/docs/adr/0013-named-scoped-api-tokens.md" target="_blank" rel="noopener">0013</a></td><td>Named, scoped API tokens (amends 0010)</td><td>Session vs API token kinds; per-token TTL including never-expire defaults under operator policy; scope intersection per request; API tokens can never administer.</td></tr>
+            <tr><td><a href="https://github.com/rahulkj/coffer/blob/main/docs/adr/0014-post-quantum-hybrid-envelope-wrapping.md" target="_blank" rel="noopener">0014</a></td><td>Post-quantum hybrid envelope wrapping (amends 0004)</td><td>ML-KEM-1024 + AES-GCM hybrid DEK wraps by default, derived from the master key; legacy wraps upgrade on rewrap; Ed25519 signatures stay classical for now.</td></tr>
+            <tr><td><a href="https://github.com/rahulkj/coffer/blob/main/docs/adr/0015-transit-leases-and-dynamic-credentials.md" target="_blank" rel="noopener">0015</a></td><td>Transit engine, leases, and dynamic credentials</td><td>Encrypt/sign-as-a-service with versioned server-side keys; one lease registry for static TTLs and ephemeral Postgres roles; audit webhook streaming.</td></tr>
           </tbody>
         </table></div>
       </section>
@@ -143,18 +146,19 @@ ci/, k8s/, Formula/ delivery and packaging assets</code></pre>
       <section class="card section">
         <h2>ADR &amp; documentation maintenance plan</h2>
         <ul class="list-tight">
-          <li><strong>Baseline complete:</strong> initial ADR set (0001–0013, with 0012/0013 amending 0006/0010) and index created in <code>docs/adr/</code>.</li>
+          <li><strong>Baseline complete:</strong> ADR set (0001–0015, with 0012–0015 amending 0006/0010/0004) and index created in <code>docs/adr/</code>.</li>
           <li><strong>Review/validation:</strong> maintainer verification against implementation, especially security-critical invariants.</li>
           <li><strong>Gap follow-ups:</strong> add ADRs when stable decisions emerge (observability contract, backup/DR, retention lifecycle, threat model, compatibility policy).</li>
           <li><strong>Governance:</strong> update/supersede ADRs with architectural changes; periodic drift audits; keep volatile details in API/README/code.</li>
         </ul>
         <p class="small">Full plan: <a href="https://github.com/rahulkj/coffer/blob/main/docs/PLAN.md" target="_blank" rel="noopener">docs/PLAN.md</a></p>
       </section>
-    </div>
+    
       <nav class="page-nav" aria-label="Documentation flow">
         <a class="prev" href="advanced.html"><span class="label">← Previous</span>Advanced</a>
         <a class="next" href="diagrams.html"><span class="label">Next →</span>Diagrams</a>
       </nav>
+</div>
   </main>
 
   <footer class="footer"><div class="container small">Coffer architecture &amp; ADRs • <a href="https://github.com/rahulkj/coffer" target="_blank" rel="noopener">GitHub</a></div></footer>

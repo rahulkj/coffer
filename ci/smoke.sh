@@ -682,6 +682,58 @@ assert_contains "completion prints a bash script" \
   "$("$K" completion bash 2>/dev/null || true)" "_keyring"
 
 # ---------------------------------------------------------------------------
+# Transit engine, leases, and PQ wrapping
+# ---------------------------------------------------------------------------
+echo "• transit, leases, pq"
+
+# New wraps are ML-KEM-1024 hybrid by default; healthz advertises the format.
+assert_contains "healthz advertises the PQ wrap format" \
+  "$(curl -s "http://127.0.0.1:$PORT/healthz")" "ml-kem-1024-hybrid-v1"
+
+"$K" transit create transit/smoke --type aes >/dev/null 2>&1 || bad "transit create failed"
+ok "transit create (aes)"
+TRANSIT_CT="$(printf 'payload-probe' | "$K" transit encrypt transit/smoke 2>/dev/null || true)"
+case "$TRANSIT_CT" in
+  v1:*) ok "transit encrypt returns versioned ciphertext" ;;
+  *) bad "transit encrypt returned [$TRANSIT_CT], want v1:…" ;;
+esac
+assert_eq "transit decrypt round-trips" \
+  "$("$K" transit decrypt transit/smoke --ciphertext "$TRANSIT_CT" 2>/dev/null)" "payload-probe"
+"$K" transit rotate transit/smoke >/dev/null 2>&1 || bad "transit rotate failed"
+assert_eq "old ciphertext still decrypts after rotation" \
+  "$("$K" transit decrypt transit/smoke --ciphertext "$TRANSIT_CT" 2>/dev/null)" "payload-probe"
+TRANSIT_CT2="$(printf 'payload-two' | "$K" transit encrypt transit/smoke 2>/dev/null || true)"
+case "$TRANSIT_CT2" in
+  v2:*) ok "post-rotation ciphertext is v2" ;;
+  *) bad "post-rotation ciphertext [$TRANSIT_CT2], want v2:…" ;;
+esac
+
+"$K" transit create transit/signing --type ed25519 >/dev/null 2>&1 || bad "transit signing create failed"
+TRANSIT_SIG="$(printf 'release-probe' | "$K" transit sign transit/signing 2>/dev/null || true)"
+assert_exit "transit verify accepts a good signature" 0 \
+  "$K" transit verify transit/signing --message 'release-probe' --signature "$TRANSIT_SIG"
+assert_exit "transit verify rejects a tampered message" 1 \
+  "$K" transit verify transit/signing --message 'tampered' --signature "$TRANSIT_SIG"
+
+# Static leases: a 1s TTL expires (410 → CLI exit 1 naming expiry); a
+# longer lease renews, then revoke kills reads immediately.
+printf '%s\n' 'short' | "$K" set leased/short --ttl 1s >/dev/null 2>&1 || bad "leased set failed"
+sleep 2
+SHORT_ERR="$("$K" get leased/short 2>&1 || true)"
+assert_contains "an expired lease reads as expired, not missing" "$SHORT_ERR" "expired"
+
+printf '%s\n' 'long-lived-ish' | "$K" set leased/long --ttl 720h >/dev/null 2>&1 || bad "long leased set failed"
+LEASE_ID="$("$K" leases list --path leased/long --json 2>/dev/null | grep -o '"id": *"[^"]*"' | head -1 | sed -e 's/.*"id": *"//' -e 's/"$//')"
+if [ -n "$LEASE_ID" ]; then ok "leases list shows the static lease"; else bad "leases list could not find the static lease"; fi
+assert_exit "leases renew extends the lease" 0 "$K" leases renew "$LEASE_ID" --ttl 24h
+"$K" leases revoke "$LEASE_ID" --force >/dev/null 2>&1 || bad "leases revoke failed"
+REVOKED_ERR="$("$K" get leased/long 2>&1 || true)"
+assert_contains "a revoked lease expires reads" "$REVOKED_ERR" "expired"
+
+# Dynamic credentials without a configured admin connection refuse cleanly.
+assert_exit "database creds without admin URL refuses" 1 "$K" database creds db/smoke --ttl 1h
+
+# ---------------------------------------------------------------------------
 # Logout
 # ---------------------------------------------------------------------------
 echo "• logout"

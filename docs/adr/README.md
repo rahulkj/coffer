@@ -25,6 +25,8 @@ This directory contains Architecture Decision Records (ADRs) for **Coffer**, the
 | [0011](0011-deployment-packaging-and-release-strategy.md) | Deployment, packaging, and release strategy | Accepted |
 | [0012](0012-namespaces-as-first-segment-tenants.md) | Namespaces as first-segment tenants over prefix grants | Accepted (amends 0006) |
 | [0013](0013-named-scoped-api-tokens.md) | Named, namespace-scoped API tokens distinct from login sessions | Accepted (amends 0010) |
+| [0014](0014-post-quantum-hybrid-envelope-wrapping.md) | Post-quantum hybrid envelope wrapping by default | Accepted (amends 0004) |
+| [0015](0015-transit-leases-and-dynamic-credentials.md) | Transit engine, leases, and dynamic credentials | Accepted |
 
 ## Creating a new ADR
 

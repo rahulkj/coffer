@@ -92,7 +92,18 @@ COFFER_TOKEN=<value> keyring get db/pass --raw   # the CI form; scope = prod+mod
 keyring exec --env DB_PASS=/prod/db/pass -- ./deploy.sh   # child exit code propagates
 keyring restore /prod/db/pass --version 3 --force
 keyring completion bash
+keyring transit create /transit/prod/key --type aes
+printf 'payload' | keyring transit encrypt /transit/prod/key   # stdout: v1:<b64>
+keyring transit sign /transit/prod/signing --message 'release-x' --type ed25519  # (key created with --type ed25519)
+printf 'x' | keyring set db/password --ttl 720h   # leased static secret; reads 410 after expiry
+keyring leases list; keyring leases renew <id> --ttl 24h; keyring leases revoke <id> --force
+keyring database creds db/app --ttl 1h   # password → stdout, user/lease → stderr
 ```
+
+Transit rules: paths in bodies server-side; encrypt/sign need write,
+decrypt/verify read; verify exits 1 on invalid. Leases always finite
+(`--ttl never` is tokens-only — `parseFiniteTTL` refuses it). Dynamic
+creds need `COFFER_DYNAMIC_PG_ADMIN_URL` server-side or refuse 400.
 
 Rules that bite: `--namespace` is global only before the sub-command
 (after it, it is the command's own flag — `tokens create`). With no
