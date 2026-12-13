@@ -203,7 +203,7 @@ summary { cursor: pointer; color: #dfe7ff; font-weight: 600; }
 }
 
 /* Prev/next flow through the documentation, in reading order. */
-.page-nav { display: flex; gap: 12px; margin-top: 20px; flex-wrap: wrap; align-items: center; }
+.page-nav { display: flex; gap: 12px; margin-top: 20px; flex-wrap: wrap; align-items: center; justify-content: center; }
 .page-nav a {
   /* Compact pills, sized to their label — not half-page cards. */
   border: 1px solid var(--border); border-radius: 999px;
@@ -211,7 +211,9 @@ summary { cursor: pointer; color: #dfe7ff; font-weight: 600; }
   font-size: .9rem; display: inline-flex; align-items: baseline; gap: 8px;
 }
 .page-nav a:hover { text-decoration: none; border-color: var(--accent); }
-.page-nav .next { margin-left: auto; }
+/* The pair sits together in the middle (prev immediately left of next),
+   never spread to the container/viewport edges. */
+.page-nav .next { margin-left: 0; }
 .page-nav .label { font-size: .78rem; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; }
 .page-nav .spacer { flex: 1; }
 
